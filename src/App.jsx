@@ -11,84 +11,163 @@ const BILL_TYPES = [
   'Entertainment & Other',
 ];
 
-const SAMPLE_DATA = {
-  paycheck: 2600,
-  monthlyBudget: 1650,
-  savingsGoal: 10000,
-  currentSaved: 3200,
-  monthlySavingsPlan: 500,
-  expenses: [
-    { id: 1, name: 'Apartment Rent', type: 'Housing & Utilities', amount: 750, dueDay: 1, paid: true },
-    { id: 2, name: 'Electricity & Water', type: 'Housing & Utilities', amount: 110, dueDay: 10, paid: true },
-    { id: 3, name: 'Fiber Internet & Mobile', type: 'Subscriptions & Phone', amount: 45, dueDay: 15, paid: false },
-    { id: 4, name: 'Weekly Groceries', type: 'Groceries & Food', amount: 420, dueDay: 20, paid: false },
-    { id: 5, name: 'Fuel & Transit', type: 'Transport & Car', amount: 140, dueDay: 25, paid: false },
-  ],
+function getCurrentMonthKey() {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+function shiftMonth(monthKey, delta) {
+  const [year, month] = monthKey.split('-').map(Number);
+  const date = new Date(year, month - 1 + delta, 1);
+  const nextYear = date.getFullYear();
+  const nextMonth = String(date.getMonth() + 1).padStart(2, '0');
+  return `${nextYear}-${nextMonth}`;
+}
+
+function formatMonthLabel(monthKey) {
+  const [year, month] = monthKey.split('-').map(Number);
+  const date = new Date(year, month - 1, 1);
+  return date.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+}
+
+const EMPTY_MONTH = {
+  paycheck: '',
+  monthlyBudget: '',
+  monthlySavingsPlan: '',
+  expenses: [],
 };
 
-function loadSavedState() {
+function loadInitialState() {
+  const currentMonth = getCurrentMonthKey();
+
   try {
-    const raw = localStorage.getItem('money_manager_v1');
-    return raw ? JSON.parse(raw) : null;
+    // 1. Check for v2 monthly storage first
+    const rawV2 = localStorage.getItem('money_manager_v2');
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2);
+      if (parsed && parsed.monthsData) {
+        return parsed;
+      }
+    }
+
+    // 2. Automatically migrate any existing v1 data into the current month
+    const rawV1 = localStorage.getItem('money_manager_v1');
+    if (rawV1) {
+      const v1 = JSON.parse(rawV1);
+      return {
+        savingsGoal: v1.savingsGoal ?? '',
+        currentSaved: v1.currentSaved ?? '',
+        monthsData: {
+          [currentMonth]: {
+            paycheck: v1.paycheck ?? '',
+            monthlyBudget: v1.monthlyBudget ?? '',
+            monthlySavingsPlan: v1.monthlySavingsPlan ?? '',
+            expenses: Array.isArray(v1.expenses) ? v1.expenses : [],
+          },
+        },
+      };
+    }
   } catch {
-    return null;
+    // Fall through to clean state if storage is unreadable
   }
+
+  return {
+    savingsGoal: '',
+    currentSaved: '',
+    monthsData: {
+      [currentMonth]: { ...EMPTY_MONTH },
+    },
+  };
 }
 
 function App() {
-  const saved = loadSavedState();
+  const initial = loadInitialState();
 
-  // Income, Budget & Savings states
-  const [paycheck, setPaycheck] = useState(saved?.paycheck ?? '');
-  const [monthlyBudget, setMonthlyBudget] = useState(saved?.monthlyBudget ?? '');
-  const [savingsGoal, setSavingsGoal] = useState(saved?.savingsGoal ?? '');
-  const [currentSaved, setCurrentSaved] = useState(saved?.currentSaved ?? '');
-  const [monthlySavingsPlan, setMonthlySavingsPlan] = useState(saved?.monthlySavingsPlan ?? '');
+  const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthKey());
+  const [monthsData, setMonthsData] = useState(initial.monthsData);
+  const [savingsGoal, setSavingsGoal] = useState(initial.savingsGoal);
+  const [currentSaved, setCurrentSaved] = useState(initial.currentSaved);
 
-  // Monthly bills list
-  const [expenses, setExpenses] = useState(saved?.expenses ?? []);
-
-  // New bill form inputs
+  // Add-bill form states
   const [billName, setBillName] = useState('');
   const [billType, setBillType] = useState(BILL_TYPES[0]);
   const [billAmount, setBillAmount] = useState('');
   const [billDueDay, setBillDueDay] = useState('');
+  const [billAlreadyPaid, setBillAlreadyPaid] = useState(false);
+
+  // Filter states
   const [filterType, setFilterType] = useState('All');
+  const [filterStatus, setFilterStatus] = useState('All'); // 'All' | 'Paid' | 'Unpaid'
 
-  // Auto-save whenever any financial value changes
+  // Save everything to localStorage automatically
   useEffect(() => {
-    const payload = {
-      paycheck,
-      monthlyBudget,
-      savingsGoal,
-      currentSaved,
-      monthlySavingsPlan,
-      expenses,
-    };
-    localStorage.setItem('money_manager_v1', JSON.stringify(payload));
-  }, [paycheck, monthlyBudget, savingsGoal, currentSaved, monthlySavingsPlan, expenses]);
+    localStorage.setItem(
+      'money_manager_v2',
+      JSON.stringify({
+        savingsGoal,
+        currentSaved,
+        monthsData,
+      })
+    );
+  }, [savingsGoal, currentSaved, monthsData]);
 
-  // Numeric conversions for safe math
+  // Active month data (falls back to previous month's income/budget defaults if new)
+  const prevMonthKey = shiftMonth(selectedMonth, -1);
+  const prevMonthData = monthsData[prevMonthKey];
+  const currentMonthData = monthsData[selectedMonth] || {
+    paycheck: prevMonthData?.paycheck ?? '',
+    monthlyBudget: prevMonthData?.monthlyBudget ?? '',
+    monthlySavingsPlan: prevMonthData?.monthlySavingsPlan ?? '',
+    expenses: [],
+  };
+
+  const { paycheck, monthlyBudget, monthlySavingsPlan, expenses } = currentMonthData;
+
+  const updateCurrentMonth = (patch) => {
+    setMonthsData((prev) => {
+      const existing = prev[selectedMonth] || {
+        paycheck: prevMonthData?.paycheck ?? '',
+        monthlyBudget: prevMonthData?.monthlyBudget ?? '',
+        monthlySavingsPlan: prevMonthData?.monthlySavingsPlan ?? '',
+        expenses: [],
+      };
+      return {
+        ...prev,
+        [selectedMonth]: {
+          ...existing,
+          ...patch,
+        },
+      };
+    });
+  };
+
+  // Safe numeric conversions
   const numPaycheck = Number(paycheck) || 0;
   const numBudget = Number(monthlyBudget) || 0;
+  const numMonthlySavings = Number(monthlySavingsPlan) || 0;
   const numGoal = Number(savingsGoal) || 0;
   const numSaved = Number(currentSaved) || 0;
-  const numMonthlySavings = Number(monthlySavingsPlan) || 0;
 
-  // Core money management calculations
+  // Monthly calculations
   const totalExpenses = expenses.reduce((sum, item) => sum + item.amount, 0);
-  const paidTotal = expenses.filter((item) => item.paid).reduce((sum, item) => sum + item.amount, 0);
-  const unpaidTotal = totalExpenses - paidTotal;
+  const paidExpenses = expenses.filter((item) => item.paid);
+  const unpaidExpenses = expenses.filter((item) => !item.paid);
+
+  const paidTotal = paidExpenses.reduce((sum, item) => sum + item.amount, 0);
+  const unpaidTotal = unpaidExpenses.reduce((sum, item) => sum + item.amount, 0);
 
   const budgetRemaining = numBudget - totalExpenses;
   const isOverBudget = numBudget > 0 && totalExpenses > numBudget;
-  const budgetPercent = numBudget > 0 ? Math.min(100, Math.round((totalExpenses / numBudget) * 100)) : 0;
+  const budgetPercent =
+    numBudget > 0 ? Math.min(100, Math.round((totalExpenses / numBudget) * 100)) : 0;
 
-  // Cash left after paying all monthly bills AND setting aside planned savings
   const safeToSpend = numPaycheck - totalExpenses - numMonthlySavings;
 
-  // Savings goal progress
-  const savingsPercent = numGoal > 0 ? Math.min(100, Math.round((numSaved / numGoal) * 100)) : 0;
+  // Overall savings goal calculations
+  const savingsPercent =
+    numGoal > 0 ? Math.min(100, Math.round((numSaved / numGoal) * 100)) : 0;
   const remainingForGoal = Math.max(0, numGoal - numSaved);
   const monthsToGoal =
     remainingForGoal === 0
@@ -109,23 +188,72 @@ function App() {
       type: billType,
       amount: numericAmount,
       dueDay: billDueDay ? Number(billDueDay) : null,
-      paid: false,
+      paid: billAlreadyPaid,
     };
 
-    setExpenses([newBill, ...expenses]);
+    updateCurrentMonth({ expenses: [newBill, ...expenses] });
     setBillName('');
     setBillAmount('');
     setBillDueDay('');
+    setBillAlreadyPaid(false);
   };
 
   const togglePaid = (id) => {
-    setExpenses(
-      expenses.map((item) => (item.id === id ? { ...item, paid: !item.paid } : item))
-    );
+    updateCurrentMonth({
+      expenses: expenses.map((item) =>
+        item.id === id ? { ...item, paid: !item.paid } : item
+      ),
+    });
   };
 
   const deleteBill = (id) => {
-    setExpenses(expenses.filter((item) => item.id !== id));
+    updateCurrentMonth({
+      expenses: expenses.filter((item) => item.id !== id),
+    });
+  };
+
+  // Copy bills from previous month into current month (resetting them to Unpaid)
+  const handleCopyFromPreviousMonth = () => {
+    if (!prevMonthData || prevMonthData.expenses.length === 0) return;
+
+    const copiedBills = prevMonthData.expenses.map((item, idx) => ({
+      ...item,
+      id: Date.now() + idx,
+      paid: false,
+    }));
+
+    updateCurrentMonth({
+      paycheck: paycheck || prevMonthData.paycheck,
+      monthlyBudget: monthlyBudget || prevMonthData.monthlyBudget,
+      monthlySavingsPlan: monthlySavingsPlan || prevMonthData.monthlySavingsPlan,
+      expenses: [...copiedBills, ...expenses],
+    });
+  };
+
+  // Roll over current month's bills into next month as Unpaid and switch to it
+  const handleStartNextMonth = () => {
+    const nextMonthKey = shiftMonth(selectedMonth, 1);
+    const existingNext = monthsData[nextMonthKey];
+
+    if (!existingNext || existingNext.expenses.length === 0) {
+      const rolledOverBills = expenses.map((item, idx) => ({
+        ...item,
+        id: Date.now() + idx,
+        paid: false,
+      }));
+
+      setMonthsData((prev) => ({
+        ...prev,
+        [nextMonthKey]: {
+          paycheck,
+          monthlyBudget,
+          monthlySavingsPlan,
+          expenses: rolledOverBills,
+        },
+      }));
+    }
+
+    setSelectedMonth(nextMonthKey);
   };
 
   const handleDepositMonthlySavings = () => {
@@ -134,28 +262,42 @@ function App() {
   };
 
   const handleLoadSample = () => {
-    setPaycheck(SAMPLE_DATA.paycheck);
-    setMonthlyBudget(SAMPLE_DATA.monthlyBudget);
-    setSavingsGoal(SAMPLE_DATA.savingsGoal);
-    setCurrentSaved(SAMPLE_DATA.currentSaved);
-    setMonthlySavingsPlan(SAMPLE_DATA.monthlySavingsPlan);
-    setExpenses(SAMPLE_DATA.expenses);
+    setSavingsGoal(10000);
+    setCurrentSaved(3200);
+    updateCurrentMonth({
+      paycheck: 2600,
+      monthlyBudget: 1650,
+      monthlySavingsPlan: 500,
+      expenses: [
+        { id: 1, name: 'Apartment Rent', type: 'Housing & Utilities', amount: 750, dueDay: 1, paid: true },
+        { id: 2, name: 'Electricity & Water', type: 'Housing & Utilities', amount: 110, dueDay: 10, paid: true },
+        { id: 3, name: 'Fiber Internet & Mobile', type: 'Subscriptions & Phone', amount: 45, dueDay: 15, paid: false },
+        { id: 4, name: 'Weekly Groceries', type: 'Groceries & Food', amount: 420, dueDay: 20, paid: false },
+        { id: 5, name: 'Fuel & Transit', type: 'Transport & Car', amount: 140, dueDay: 25, paid: false },
+      ],
+    });
   };
 
   const handleResetAll = () => {
-    setPaycheck('');
-    setMonthlyBudget('');
+    const currentMonth = getCurrentMonthKey();
+    setSelectedMonth(currentMonth);
+    setMonthsData({ [currentMonth]: { ...EMPTY_MONTH } });
     setSavingsGoal('');
     setCurrentSaved('');
-    setMonthlySavingsPlan('');
-    setExpenses([]);
     localStorage.removeItem('money_manager_v1');
+    localStorage.removeItem('money_manager_v2');
   };
 
-  const filteredExpenses =
-    filterType === 'All' ? expenses : expenses.filter((item) => item.type === filterType);
+  // Apply both Bill Type and Paid/Unpaid filters
+  const filteredExpenses = expenses.filter((item) => {
+    const matchesType = filterType === 'All' || item.type === filterType;
+    const matchesStatus =
+      filterStatus === 'All' ||
+      (filterStatus === 'Paid' && item.paid) ||
+      (filterStatus === 'Unpaid' && !item.paid);
+    return matchesType && matchesStatus;
+  });
 
-  // Group totals by bill category
   const categoryBreakdown = BILL_TYPES.map((type) => {
     const sum = expenses
       .filter((item) => item.type === type)
@@ -168,7 +310,7 @@ function App() {
       <header className="topbar">
         <div>
           <h1>Personal Money & Budget Manager</h1>
-          <p>Plan your paycheck, track monthly bills, and hit your savings target.</p>
+          <p>Track monthly bills, mark what is already paid, and plan ahead.</p>
         </div>
         <div className="topbar-actions">
           <button type="button" className="btn-secondary" onClick={handleLoadSample}>
@@ -180,9 +322,50 @@ function App() {
         </div>
       </header>
 
+      {/* Month Switcher Bar */}
+      <section className="month-bar">
+        <div className="month-nav">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setSelectedMonth(shiftMonth(selectedMonth, -1))}
+            title="Previous Month"
+          >
+            ◀ Prev
+          </button>
+
+          <div className="month-current">
+            <span className="month-title">{formatMonthLabel(selectedMonth)}</span>
+            <input
+              type="month"
+              value={selectedMonth}
+              onChange={(e) => e.target.value && setSelectedMonth(e.target.value)}
+              aria-label="Select month"
+            />
+          </div>
+
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setSelectedMonth(shiftMonth(selectedMonth, 1))}
+            title="Next Month"
+          >
+            Next ▶
+          </button>
+        </div>
+
+        <div className="month-actions">
+          {expenses.length > 0 && (
+            <button type="button" className="btn-outline-primary" onClick={handleStartNextMonth}>
+              Copy Bills to {formatMonthLabel(shiftMonth(selectedMonth, 1))} →
+            </button>
+          )}
+        </div>
+      </section>
+
       {/* Step 1: Income, Budget & Savings Inputs */}
       <section className="card">
-        <h2>1. Your Monthly Plan</h2>
+        <h2>1. Plan for {formatMonthLabel(selectedMonth)} & Savings Goal</h2>
         <div className="plan-grid">
           <label>
             <span>Monthly Paycheck (€)</span>
@@ -192,7 +375,11 @@ function App() {
               step="10"
               placeholder="e.g. 2500"
               value={paycheck}
-              onChange={(e) => setPaycheck(e.target.value === '' ? '' : Number(e.target.value))}
+              onChange={(e) =>
+                updateCurrentMonth({
+                  paycheck: e.target.value === '' ? '' : Number(e.target.value),
+                })
+              }
             />
           </label>
 
@@ -204,7 +391,11 @@ function App() {
               step="10"
               placeholder="e.g. 1600"
               value={monthlyBudget}
-              onChange={(e) => setMonthlyBudget(e.target.value === '' ? '' : Number(e.target.value))}
+              onChange={(e) =>
+                updateCurrentMonth({
+                  monthlyBudget: e.target.value === '' ? '' : Number(e.target.value),
+                })
+              }
             />
           </label>
 
@@ -217,7 +408,9 @@ function App() {
               placeholder="e.g. 400"
               value={monthlySavingsPlan}
               onChange={(e) =>
-                setMonthlySavingsPlan(e.target.value === '' ? '' : Number(e.target.value))
+                updateCurrentMonth({
+                  monthlySavingsPlan: e.target.value === '' ? '' : Number(e.target.value),
+                })
               }
             />
           </label>
@@ -230,19 +423,23 @@ function App() {
               step="50"
               placeholder="e.g. 10000"
               value={savingsGoal}
-              onChange={(e) => setSavingsGoal(e.target.value === '' ? '' : Number(e.target.value))}
+              onChange={(e) =>
+                setSavingsGoal(e.target.value === '' ? '' : Number(e.target.value))
+              }
             />
           </label>
 
           <label>
-            <span>Already Saved So Far (€)</span>
+            <span>Already Saved Total (€)</span>
             <input
               type="number"
               min="0"
               step="50"
               placeholder="e.g. 2000"
               value={currentSaved}
-              onChange={(e) => setCurrentSaved(e.target.value === '' ? '' : Number(e.target.value))}
+              onChange={(e) =>
+                setCurrentSaved(e.target.value === '' ? '' : Number(e.target.value))
+              }
             />
           </label>
         </div>
@@ -251,10 +448,11 @@ function App() {
       {/* Step 2: Live Financial Dashboard */}
       <section className="summary-grid">
         <div className="stat-card">
-          <span className="stat-label">Total Monthly Bills</span>
+          <span className="stat-label">{formatMonthLabel(selectedMonth)} Bills</span>
           <strong className="stat-value">€{totalExpenses.toFixed(2)}</strong>
           <small className="stat-sub">
-            Paid: €{paidTotal.toFixed(2)} | Unpaid: €{unpaidTotal.toFixed(2)}
+            <span className="text-success">Already Paid: €{paidTotal.toFixed(2)}</span> •{' '}
+            <span className="text-amber">Still to Pay: €{unpaidTotal.toFixed(2)}</span>
           </small>
         </div>
 
@@ -281,11 +479,11 @@ function App() {
           <strong className={`stat-value ${safeToSpend < 0 ? 'text-danger' : 'text-success'}`}>
             €{safeToSpend.toFixed(2)}
           </strong>
-          <small className="stat-sub">Paycheck minus bills & planned savings</small>
+          <small className="stat-sub">Paycheck minus all bills & planned savings</small>
         </div>
 
         <div className="stat-card">
-          <span className="stat-label">Savings Goal Progress</span>
+          <span className="stat-label">Overall Savings Goal</span>
           <strong className="stat-value">
             €{numSaved.toFixed(0)} / €{numGoal.toFixed(0)}
           </strong>
@@ -311,13 +509,13 @@ function App() {
       {/* Step 3: Add Expense & View Breakdown */}
       <div className="main-columns">
         <section className="card">
-          <h2>2. Add a Monthly Bill or Expense</h2>
+          <h2>2. Add a Bill for {formatMonthLabel(selectedMonth)}</h2>
           <form className="bill-form" onSubmit={handleAddBill}>
             <label>
               <span>Bill Name</span>
               <input
                 type="text"
-                placeholder="e.g. Electricity, Rent, Netflix"
+                placeholder="e.g. Electricity, Rent, Internet"
                 value={billName}
                 onChange={(e) => setBillName(e.target.value)}
                 required
@@ -362,6 +560,15 @@ function App() {
               </label>
             </div>
 
+            <label className="already-paid-box">
+              <input
+                type="checkbox"
+                checked={billAlreadyPaid}
+                onChange={(e) => setBillAlreadyPaid(e.target.checked)}
+              />
+              <span>Already paid for {formatMonthLabel(selectedMonth)}</span>
+            </label>
+
             <button type="submit" className="btn-primary">
               + Add Expense
             </button>
@@ -393,21 +600,56 @@ function App() {
         {/* Step 4: Monthly Expenses List */}
         <section className="card">
           <div className="list-header">
-            <h2>3. Your Monthly Bills ({filteredExpenses.length})</h2>
-            <select value={filterType} onChange={(e) => setFilterType(e.target.value)}>
-              <option value="All">All Bill Types</option>
-              {BILL_TYPES.map((type) => (
-                <option key={type} value={type}>
-                  {type}
-                </option>
-              ))}
-            </select>
+            <h2>
+              3. {formatMonthLabel(selectedMonth)} Bills ({filteredExpenses.length})
+            </h2>
+
+            <div className="filter-group">
+              <select
+                value={filterStatus}
+                onChange={(e) => setFilterStatus(e.target.value)}
+                aria-label="Filter by payment status"
+              >
+                <option value="All">All ({expenses.length})</option>
+                <option value="Unpaid">Unpaid ({unpaidExpenses.length})</option>
+                <option value="Paid">Already Paid ({paidExpenses.length})</option>
+              </select>
+
+              <select
+                value={filterType}
+                onChange={(e) => setFilterType(e.target.value)}
+                aria-label="Filter by bill type"
+              >
+                <option value="All">All Types</option>
+                {BILL_TYPES.map((type) => (
+                  <option key={type} value={type}>
+                    {type}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
+
+          {expenses.length === 0 && prevMonthData && prevMonthData.expenses.length > 0 && (
+            <div className="rollover-banner">
+              <p>
+                No bills entered for <strong>{formatMonthLabel(selectedMonth)}</strong> yet.
+              </p>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={handleCopyFromPreviousMonth}
+              >
+                Import {prevMonthData.expenses.length} Bills from {formatMonthLabel(prevMonthKey)} (as Unpaid)
+              </button>
+            </div>
+          )}
 
           {filteredExpenses.length === 0 ? (
             <p className="empty-text">
-              No bills added yet. Add your monthly expenses on the left or click{' '}
-              <strong>Load Example</strong> at the top.
+              {expenses.length === 0
+                ? 'No bills added for this month yet. Add one on the left (check "Already paid" if you already paid it!).'
+                : 'No bills match the selected filter.'}
             </p>
           ) : (
             <ul className="bill-list">
@@ -420,7 +662,12 @@ function App() {
                       onChange={() => togglePaid(item.id)}
                     />
                     <div>
-                      <strong>{item.name}</strong>
+                      <div className="bill-title-row">
+                        <strong>{item.name}</strong>
+                        <span className={item.paid ? 'status-badge paid' : 'status-badge unpaid'}>
+                          {item.paid ? '✓ Paid' : 'Unpaid'}
+                        </span>
+                      </div>
                       <div className="bill-meta">
                         <span className="pill">{item.type}</span>
                         {item.dueDay && <span>Due: Day {item.dueDay}</span>}
