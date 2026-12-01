@@ -90,7 +90,6 @@ function loadInitialState() {
   const currentMonth = getCurrentMonthKey();
 
   try {
-    // 1. Check v3 storage
     const rawV3 = localStorage.getItem('money_manager_v3');
     if (rawV3) {
       const parsed = JSON.parse(rawV3);
@@ -104,7 +103,6 @@ function loadInitialState() {
       }
     }
 
-    // 2. Migrate v2 storage seamlessly
     const rawV2 = localStorage.getItem('money_manager_v2');
     if (rawV2) {
       const v2 = JSON.parse(rawV2);
@@ -114,6 +112,7 @@ function loadInitialState() {
           paycheck: mVal.paycheck ?? '',
           monthlyBudget: mVal.monthlyBudget ?? '',
           monthlySavingsPlan: mVal.monthlySavingsPlan ?? '',
+          payday: 1,
           expenses: (mVal.expenses || []).map((exp) => ({
             id: exp.id || Date.now() + Math.random(),
             name: exp.name,
@@ -132,11 +131,18 @@ function loadInitialState() {
         currentSaved: v2.currentSaved ?? '',
         monthsData: Object.keys(migratedMonths).length
           ? migratedMonths
-          : { [currentMonth]: { paycheck: '', monthlyBudget: '', monthlySavingsPlan: '', expenses: [] } },
+          : {
+              [currentMonth]: {
+                paycheck: '',
+                monthlyBudget: '',
+                monthlySavingsPlan: '',
+                payday: 1,
+                expenses: [],
+              },
+            },
       };
     }
 
-    // 3. Migrate v1 storage seamlessly
     const rawV1 = localStorage.getItem('money_manager_v1');
     if (rawV1) {
       const v1 = JSON.parse(rawV1);
@@ -149,6 +155,7 @@ function loadInitialState() {
             paycheck: v1.paycheck ?? '',
             monthlyBudget: v1.monthlyBudget ?? '',
             monthlySavingsPlan: v1.monthlySavingsPlan ?? '',
+            payday: 1,
             expenses: (v1.expenses || []).map((exp) => ({
               id: exp.id || Date.now() + Math.random(),
               name: exp.name,
@@ -176,6 +183,7 @@ function loadInitialState() {
         paycheck: '',
         monthlyBudget: '',
         monthlySavingsPlan: '',
+        payday: 1,
         expenses: [],
       },
     },
@@ -192,15 +200,19 @@ function App() {
   const [savingsGoal, setSavingsGoal] = useState(initial.savingsGoal);
   const [currentSaved, setCurrentSaved] = useState(initial.currentSaved);
 
-  // UI Navigation & Panels
+  // UI Navigation, Panels & Safe Two-Click Resets
   const [activeTab, setActiveTab] = useState('split'); // 'split' | 'calendar' | 'analytics'
   const [selectedDay, setSelectedDay] = useState(todayInfo.day);
   const [showCustomizer, setShowCustomizer] = useState(false);
   const [celebrationMsg, setCelebrationMsg] = useState('');
+  const [confirmResetAll, setConfirmResetAll] = useState(false);
+  const [confirmClearMonth, setConfirmClearMonth] = useState(false);
 
   // Add Bill Form States
   const [billName, setBillName] = useState('');
-  const [billCategoryId, setBillCategoryId] = useState(initial.settings.categories[0]?.id || 'housing');
+  const [billCategoryId, setBillCategoryId] = useState(
+    initial.settings.categories[0]?.id || 'housing'
+  );
   const [billAmount, setBillAmount] = useState('');
   const [billDueDay, setBillDueDay] = useState(String(todayInfo.day));
   const [billAlreadyPaid, setBillAlreadyPaid] = useState(false);
@@ -220,7 +232,7 @@ function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterCategory, setFilterCategory] = useState('All');
   const [filterStatus, setFilterStatus] = useState('All');
-  const [sortBy, setSortBy] = useState('dueDay'); // 'dueDay' | 'amountDesc' | 'status'
+  const [sortBy, setSortBy] = useState('dueDay');
 
   // Sync to localStorage
   useEffect(() => {
@@ -235,15 +247,28 @@ function App() {
     );
   }, [settings, savingsGoal, currentSaved, monthsData]);
 
-  // Apply Dark/Light theme and dynamic Accent Color to document root
+  // Apply Dark/Light theme and dynamic Accent Color
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', settings.themeMode);
     document.documentElement.style.setProperty('--accent', settings.accentColor);
   }, [settings.themeMode, settings.accentColor]);
 
+  // Auto-cancel unconfirmed reset buttons after 4 seconds
+  useEffect(() => {
+    if (!confirmResetAll) return;
+    const t = setTimeout(() => setConfirmResetAll(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirmResetAll]);
+
+  useEffect(() => {
+    if (!confirmClearMonth) return;
+    const t = setTimeout(() => setConfirmClearMonth(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirmClearMonth]);
+
   const triggerCelebration = (msg) => {
     setCelebrationMsg(msg);
-    setTimeout(() => setCelebrationMsg(''), 3000);
+    setTimeout(() => setCelebrationMsg(''), 3200);
   };
 
   // Active month data
@@ -253,10 +278,22 @@ function App() {
     paycheck: prevMonthData?.paycheck ?? '',
     monthlyBudget: prevMonthData?.monthlyBudget ?? '',
     monthlySavingsPlan: prevMonthData?.monthlySavingsPlan ?? '',
+    payday: prevMonthData?.payday ?? settings.payday ?? 1,
     expenses: [],
   };
 
   const { paycheck, monthlyBudget, monthlySavingsPlan, expenses } = currentMonthData;
+  const daysInSelectedMonth = getDaysInMonth(selectedMonth);
+
+  const rawPayday =
+    currentMonthData.payday !== undefined
+      ? currentMonthData.payday
+      : prevMonthData?.payday ?? settings.payday ?? 1;
+
+  const effectivePayday = Math.min(
+    daysInSelectedMonth,
+    Math.max(1, Number(rawPayday) || 1)
+  );
 
   const updateCurrentMonth = (patch) => {
     setMonthsData((prev) => {
@@ -264,6 +301,7 @@ function App() {
         paycheck: prevMonthData?.paycheck ?? '',
         monthlyBudget: prevMonthData?.monthlyBudget ?? '',
         monthlySavingsPlan: prevMonthData?.monthlySavingsPlan ?? '',
+        payday: prevMonthData?.payday ?? settings.payday ?? 1,
         expenses: [],
       };
       return {
@@ -278,6 +316,22 @@ function App() {
 
   const updateSettings = (patch) => {
     setSettings((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handlePaydayInputChange = (val) => {
+    if (val === '') {
+      updateCurrentMonth({ payday: '' });
+      return;
+    }
+    const clamped = Math.min(31, Math.max(1, Number(val)));
+    updateCurrentMonth({ payday: clamped });
+    updateSettings({ payday: clamped });
+  };
+
+  const handleSetCalendarDayAsPayday = (day) => {
+    updateCurrentMonth({ payday: day });
+    updateSettings({ payday: day });
+    triggerCelebration(`💰 Payday moved to Day ${day}!`);
   };
 
   const getCategoryById = (catId) =>
@@ -328,12 +382,24 @@ function App() {
 
   const safeToSpend = numPaycheck - totalExpenses - numMonthlySavings;
 
-  // Daily allowance for remaining days in month
-  const daysInSelectedMonth = getDaysInMonth(selectedMonth);
-  const daysRemainingInMonth = isCurrentMonth
-    ? Math.max(1, daysInSelectedMonth - todayInfo.day + 1)
-    : daysInSelectedMonth;
-  const dailyAllowance = safeToSpend > 0 ? safeToSpend / daysRemainingInMonth : 0;
+  // Payday countdown helper
+  const paydayStatusText = useMemo(() => {
+    if (!isCurrentMonth) {
+      return `Payday: ${formatShortMonth(selectedMonth)} ${effectivePayday}`;
+    }
+    if (todayInfo.day === effectivePayday) {
+      return '🎉 Today is Payday!';
+    }
+    if (todayInfo.day < effectivePayday) {
+      const diff = effectivePayday - todayInfo.day;
+      return `Payday: Day ${effectivePayday} (in ${diff} day${diff === 1 ? '' : 's'})`;
+    }
+    const nextMonthKey = shiftMonth(selectedMonth, 1);
+    const nextPayday = Math.min(getDaysInMonth(nextMonthKey), effectivePayday);
+    const daysLeftThisMonth = daysInSelectedMonth - todayInfo.day;
+    const totalWait = daysLeftThisMonth + nextPayday;
+    return `Next Payday: ${formatShortMonth(nextMonthKey)} ${nextPayday} (in ${totalWait}d)`;
+  }, [isCurrentMonth, selectedMonth, effectivePayday, todayInfo.day, daysInSelectedMonth]);
 
   // Savings Goal Math
   const savingsPercent =
@@ -363,7 +429,15 @@ function App() {
     if (overdueExpenses.length === 0 && expenses.length > 0) score += 10;
     else score -= overdueExpenses.length * 5;
     return Math.max(0, Math.min(100, score));
-  }, [numPaycheck, numMonthlySavings, safeToSpend, numBudget, isOverBudget, overdueExpenses.length, expenses.length]);
+  }, [
+    numPaycheck,
+    numMonthlySavings,
+    safeToSpend,
+    numBudget,
+    isOverBudget,
+    overdueExpenses.length,
+    expenses.length,
+  ]);
 
   // 50 / 30 / 20 Rule Breakdown
   const needsTotal = expenses
@@ -389,15 +463,15 @@ function App() {
         day,
         bills: dayBills,
         isToday: isCurrentMonth && day === todayInfo.day,
-        isPayday: Number(settings.payday) === day,
+        isPayday: effectivePayday === day,
       });
     }
     return cells;
-  }, [selectedMonth, expenses, isCurrentMonth, todayInfo.day, settings.payday]);
+  }, [selectedMonth, expenses, isCurrentMonth, todayInfo.day, effectivePayday]);
 
   const selectedDayBills = expenses.filter((b) => (b.dueDay || 1) === selectedDay);
 
-  // Category Breakdown for Donut Chart & List
+  // Category Breakdown for Donut Chart
   const categoryBreakdown = useMemo(() => {
     return settings.categories
       .map((cat) => {
@@ -493,7 +567,10 @@ function App() {
               ...editingBill,
               name: editingBill.name.trim(),
               amount: Number(editingBill.amount),
-              dueDay: Math.min(daysInSelectedMonth, Math.max(1, Number(editingBill.dueDay) || 1)),
+              dueDay: Math.min(
+                daysInSelectedMonth,
+                Math.max(1, Number(editingBill.dueDay) || 1)
+              ),
             }
           : item
       ),
@@ -534,6 +611,7 @@ function App() {
       paycheck: paycheck || prevMonthData.paycheck,
       monthlyBudget: monthlyBudget || prevMonthData.monthlyBudget,
       monthlySavingsPlan: monthlySavingsPlan || prevMonthData.monthlySavingsPlan,
+      payday: prevMonthData.payday ?? effectivePayday,
       expenses: [...copied, ...expenses],
     });
     triggerCelebration(`Imported ${copied.length} bills from ${formatMonthLabel(prevMonthKey)}`);
@@ -558,6 +636,7 @@ function App() {
           paycheck,
           monthlyBudget,
           monthlySavingsPlan,
+          payday: effectivePayday,
           expenses: rolledOver,
         },
       }));
@@ -629,14 +708,23 @@ function App() {
           triggerCelebration('Backup restored successfully!');
         }
       } catch {
-        alert('Invalid backup JSON file.');
+        triggerCelebration('Invalid backup JSON file.');
       }
     };
     reader.readAsText(file);
   };
 
   const handleExportCSV = () => {
-    const headers = ['Month', 'Due Day', 'Bill Name', 'Category', 'Amount', 'Status', 'Recurring', 'Note'];
+    const headers = [
+      'Month',
+      'Due Day',
+      'Bill Name',
+      'Category',
+      'Amount',
+      'Status',
+      'Recurring',
+      'Note',
+    ];
     const rows = expenses.map((b) => [
       selectedMonth,
       b.dueDay || 1,
@@ -662,12 +750,14 @@ function App() {
     setSelectedMonth(todayInfo.monthKey);
     setSavingsGoal(12000);
     setCurrentSaved(4850);
+    setConfirmResetAll(false);
     setMonthsData((prev) => ({
       ...prev,
       [lastMonth]: {
         paycheck: 2800,
         monthlyBudget: 1750,
         monthlySavingsPlan: 600,
+        payday: effectivePayday,
         expenses: [
           { id: 101, name: 'Apartment Rent', categoryId: 'housing', amount: 750, dueDay: 1, paid: true, recurring: true, note: 'Bank transfer' },
           { id: 102, name: 'Electricity & Heating', categoryId: 'housing', amount: 135, dueDay: 8, paid: true, recurring: true, note: '' },
@@ -680,6 +770,7 @@ function App() {
         paycheck: 2800,
         monthlyBudget: 1750,
         monthlySavingsPlan: 600,
+        payday: effectivePayday,
         expenses: [
           { id: 201, name: 'Apartment Rent', categoryId: 'housing', amount: 750, dueDay: 1, paid: true, recurring: true, note: 'Paid on the 1st' },
           { id: 202, name: 'Electricity & Water', categoryId: 'housing', amount: 118, dueDay: 6, paid: true, recurring: true, note: '' },
@@ -691,19 +782,54 @@ function App() {
         ],
       },
     }));
-    triggerCelebration('Loaded rich 2-month demo! Check Previous Month vs Current Month on the Calendar.');
+    triggerCelebration('Loaded 2-Month Demo! Click "Clear All Data" anytime to wipe it.');
   };
 
+  // Safe two-step wipe of current month only
+  const handleClearCurrentMonth = () => {
+    if (!confirmClearMonth) {
+      setConfirmClearMonth(true);
+      return;
+    }
+    setMonthsData((prev) => ({
+      ...prev,
+      [selectedMonth]: {
+        paycheck: '',
+        monthlyBudget: '',
+        monthlySavingsPlan: '',
+        payday: effectivePayday,
+        expenses: [],
+      },
+    }));
+    setConfirmClearMonth(false);
+    triggerCelebration(`Cleared all bills & plan for ${formatMonthLabel(selectedMonth)}.`);
+  };
+
+  // Safe two-step wipe of ALL months & demo data
   const handleResetAll = () => {
-    if (!window.confirm('Reset all months, bills, and savings data?')) return;
+    if (!confirmResetAll) {
+      setConfirmResetAll(true);
+      return;
+    }
     const curMonth = getCurrentMonthKey();
     setSelectedMonth(curMonth);
-    setMonthsData({ [curMonth]: { paycheck: '', monthlyBudget: '', monthlySavingsPlan: '', expenses: [] } });
+    setSelectedDay(todayInfo.day);
+    setMonthsData({
+      [curMonth]: {
+        paycheck: '',
+        monthlyBudget: '',
+        monthlySavingsPlan: '',
+        payday: effectivePayday,
+        expenses: [],
+      },
+    });
     setSavingsGoal('');
     setCurrentSaved('');
+    setConfirmResetAll(false);
     localStorage.removeItem('money_manager_v1');
     localStorage.removeItem('money_manager_v2');
     localStorage.removeItem('money_manager_v3');
+    triggerCelebration('All data cleared! You have a completely clean slate.');
   };
 
   // Filtered & Sorted Bills
@@ -788,6 +914,14 @@ function App() {
           <button type="button" className="btn-secondary" onClick={handleLoadRichDemo}>
             ✨ Load 2-Month Demo
           </button>
+
+          <button
+            type="button"
+            className={confirmResetAll ? 'btn-danger-solid' : 'btn-danger-outline'}
+            onClick={handleResetAll}
+          >
+            {confirmResetAll ? '⚠️ Confirm Clear All' : '🗑 Clear All Data'}
+          </button>
         </div>
       </header>
 
@@ -795,9 +929,8 @@ function App() {
       {showCustomizer && (
         <section className="customizer-panel card">
           <div className="customizer-grid">
-            {/* Theme & Currency */}
             <div className="customizer-box">
-              <h3>🎨 Colors, Currency & Payday</h3>
+              <h3>🎨 Colors & Currency</h3>
               <label>
                 <span>Accent Color</span>
                 <div className="swatch-row">
@@ -836,19 +969,18 @@ function App() {
                 </label>
 
                 <label>
-                  <span>Monthly Payday (1–31)</span>
+                  <span>Default Payday (1–31)</span>
                   <input
                     type="number"
                     min="1"
                     max="31"
-                    value={settings.payday}
-                    onChange={(e) => updateSettings({ payday: Number(e.target.value) || 1 })}
+                    value={rawPayday}
+                    onChange={(e) => handlePaydayInputChange(e.target.value)}
                   />
                 </label>
               </div>
             </div>
 
-            {/* Custom Categories Manager */}
             <div className="customizer-box">
               <h3>🏷️ Custom Bill Categories</h3>
               <form className="cat-creator" onSubmit={handleAddCustomCategory}>
@@ -871,10 +1003,7 @@ function App() {
                   value={newCatColor}
                   onChange={(e) => setNewCatColor(e.target.value)}
                 />
-                <select
-                  value={newCatBucket}
-                  onChange={(e) => setNewCatBucket(e.target.value)}
-                >
+                <select value={newCatBucket} onChange={(e) => setNewCatBucket(e.target.value)}>
                   <option value="needs">Need (50%)</option>
                   <option value="wants">Want (30%)</option>
                 </select>
@@ -905,7 +1034,6 @@ function App() {
               </div>
             </div>
 
-            {/* Backup & Reset */}
             <div className="customizer-box">
               <h3>💾 Data Backup & Export</h3>
               <p className="muted-sm">
@@ -922,9 +1050,6 @@ function App() {
                 <button type="button" className="btn-secondary" onClick={handleExportCSV}>
                   📊 Export Month CSV
                 </button>
-                <button type="button" className="btn-danger-outline" onClick={handleResetAll}>
-                  🗑 Reset All Data
-                </button>
               </div>
             </div>
           </div>
@@ -940,6 +1065,7 @@ function App() {
             onClick={() => {
               setSelectedMonth(shiftMonth(selectedMonth, -1));
               setSelectedDay(1);
+              setConfirmClearMonth(false);
             }}
           >
             ◀ Last Month
@@ -950,7 +1076,12 @@ function App() {
             <input
               type="month"
               value={selectedMonth}
-              onChange={(e) => e.target.value && setSelectedMonth(e.target.value)}
+              onChange={(e) => {
+                if (e.target.value) {
+                  setSelectedMonth(e.target.value);
+                  setConfirmClearMonth(false);
+                }
+              }}
             />
           </div>
 
@@ -960,6 +1091,7 @@ function App() {
             onClick={() => {
               setSelectedMonth(shiftMonth(selectedMonth, 1));
               setSelectedDay(1);
+              setConfirmClearMonth(false);
             }}
           >
             Next Month ▶
@@ -977,6 +1109,17 @@ function App() {
               Jump to Today
             </button>
           )}
+
+          <button
+            type="button"
+            className={confirmClearMonth ? 'btn-danger-solid' : 'btn-secondary'}
+            onClick={handleClearCurrentMonth}
+            title="Clear only this month's bills and plan"
+          >
+            {confirmClearMonth
+              ? `⚠️ Confirm Clear ${formatShortMonth(selectedMonth)}`
+              : `🧹 Clear ${formatShortMonth(selectedMonth)}`}
+          </button>
         </div>
 
         <div className="view-tabs">
@@ -1044,18 +1187,18 @@ function App() {
               style={{ width: `${budgetPercent}%` }}
             />
           </div>
-          <small className="kpi-sub">{budgetPercent}% of {formatMoneyShort(numBudget)} budget used</small>
+          <small className="kpi-sub">
+            {budgetPercent}% of {formatMoneyShort(numBudget)} budget used
+          </small>
         </div>
 
         <div className="kpi-card">
-          <span className="kpi-label">Safe-to-Spend & Daily Limit</span>
+          <span className="kpi-label">Safe-to-Spend & Payday</span>
           <div className={`kpi-main ${safeToSpend < 0 ? 'text-danger' : 'text-success'}`}>
             {formatMoney(safeToSpend)}
           </div>
           <small className="kpi-sub">
-            {safeToSpend > 0
-              ? `~${formatMoney(dailyAllowance)}/day for ${daysRemainingInMonth} days left`
-              : 'Bills + savings exceed paycheck'}
+            <strong>{paydayStatusText}</strong>
           </small>
         </div>
 
@@ -1105,10 +1248,10 @@ function App() {
         </div>
       </section>
 
-      {/* Collapsible / Compact Monthly Plan Bar */}
+      {/* Monthly Plan Bar with Changeable Payday */}
       <section className="card plan-bar-card">
         <div className="plan-bar-header">
-          <h2>1. {formatMonthLabel(selectedMonth)} Income, Budget & Savings Plan</h2>
+          <h2>1. {formatMonthLabel(selectedMonth)} Income, Payday & Savings Plan</h2>
           <div className="plan-quick-actions">
             {overdueExpenses.length > 0 && (
               <button type="button" className="btn-warning" onClick={handleMarkDueBillsPaid}>
@@ -1116,7 +1259,11 @@ function App() {
               </button>
             )}
             {expenses.length > 0 && (
-              <button type="button" className="btn-outline-accent" onClick={handleRolloverToNextMonth}>
+              <button
+                type="button"
+                className="btn-outline-accent"
+                onClick={handleRolloverToNextMonth}
+              >
                 Rollover Recurring to {formatShortMonth(shiftMonth(selectedMonth, 1))} →
               </button>
             )}
@@ -1133,10 +1280,25 @@ function App() {
               placeholder="2800"
               value={paycheck}
               onChange={(e) =>
-                updateCurrentMonth({ paycheck: e.target.value === '' ? '' : Number(e.target.value) })
+                updateCurrentMonth({
+                  paycheck: e.target.value === '' ? '' : Number(e.target.value),
+                })
               }
             />
           </label>
+
+          <label>
+            <span>💰 Payday (Day 1–31)</span>
+            <input
+              type="number"
+              min="1"
+              max="31"
+              placeholder="1"
+              value={rawPayday}
+              onChange={(e) => handlePaydayInputChange(e.target.value)}
+            />
+          </label>
+
           <label>
             <span>Spending Budget ({cur})</span>
             <input
@@ -1146,10 +1308,13 @@ function App() {
               placeholder="1750"
               value={monthlyBudget}
               onChange={(e) =>
-                updateCurrentMonth({ monthlyBudget: e.target.value === '' ? '' : Number(e.target.value) })
+                updateCurrentMonth({
+                  monthlyBudget: e.target.value === '' ? '' : Number(e.target.value),
+                })
               }
             />
           </label>
+
           <label>
             <span>Monthly Savings ({cur})</span>
             <input
@@ -1165,6 +1330,7 @@ function App() {
               }
             />
           </label>
+
           <label>
             <span>Total Savings Goal ({cur})</span>
             <input
@@ -1173,9 +1339,12 @@ function App() {
               step="50"
               placeholder="12000"
               value={savingsGoal}
-              onChange={(e) => setSavingsGoal(e.target.value === '' ? '' : Number(e.target.value))}
+              onChange={(e) =>
+                setSavingsGoal(e.target.value === '' ? '' : Number(e.target.value))
+              }
             />
           </label>
+
           <label>
             <span>Already Saved ({cur})</span>
             <input
@@ -1184,13 +1353,15 @@ function App() {
               step="50"
               placeholder="4850"
               value={currentSaved}
-              onChange={(e) => setCurrentSaved(e.target.value === '' ? '' : Number(e.target.value))}
+              onChange={(e) =>
+                setCurrentSaved(e.target.value === '' ? '' : Number(e.target.value))
+              }
             />
           </label>
         </div>
       </section>
 
-      {/* VISUAL CALENDAR SECTION (Shown in 'split' and 'calendar' tabs) */}
+      {/* VISUAL CALENDAR SECTION */}
       {(activeTab === 'split' || activeTab === 'calendar') && (
         <section className="calendar-layout">
           <div className="card calendar-card">
@@ -1198,7 +1369,7 @@ function App() {
               <div>
                 <h2>🗓 {formatMonthLabel(selectedMonth)} Visual Bill Calendar</h2>
                 <p className="muted-sm">
-                  Click any day to inspect or schedule bills. Compare paid vs. unpaid at a glance.
+                  Click any day to inspect bills, schedule new ones, or move your Payday.
                 </p>
               </div>
               <div className="calendar-legend">
@@ -1212,7 +1383,7 @@ function App() {
                   <i className="dot-overdue" /> Overdue
                 </span>
                 <span className="legend-item">
-                  <i className="dot-payday" /> Payday
+                  <i className="dot-payday" /> Payday (Day {effectivePayday})
                 </span>
               </div>
             </div>
@@ -1239,7 +1410,7 @@ function App() {
                     onClick={() => handleSelectCalendarDay(cell.day)}
                     className={`cal-cell ${isSelected ? 'selected' : ''} ${
                       cell.isToday ? 'today' : ''
-                    }`}
+                    } ${cell.isPayday ? 'payday-cell' : ''}`}
                   >
                     <div className="cal-cell-top">
                       <span className="cal-day-num">{cell.day}</span>
@@ -1259,7 +1430,9 @@ function App() {
                             className={`cal-bill-pill ${
                               b.paid ? 'pill-paid' : overdue ? 'pill-overdue' : 'pill-unpaid'
                             }`}
-                            style={!b.paid && !overdue ? { borderLeftColor: cat.color } : undefined}
+                            style={
+                              !b.paid && !overdue ? { borderLeftColor: cat.color } : undefined
+                            }
                             title={`${b.name} - ${formatMoney(b.amount)} (${
                               b.paid ? 'Paid' : overdue ? 'Overdue' : 'Unpaid'
                             })`}
@@ -1286,8 +1459,16 @@ function App() {
                 <h3>
                   📌 {formatShortMonth(selectedMonth)} {selectedDay} Details
                 </h3>
-                {Number(settings.payday) === selectedDay && (
+                {effectivePayday === selectedDay ? (
                   <span className="payday-pill">💰 Payday</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-payday-set"
+                    onClick={() => handleSetCalendarDayAsPayday(selectedDay)}
+                  >
+                    💰 Set Day {selectedDay} as Payday
+                  </button>
                 )}
               </div>
 
@@ -1421,10 +1602,9 @@ function App() {
         </section>
       )}
 
-      {/* ANALYTICS & CHARTS SECTION (Shown in 'split' and 'analytics' tabs) */}
+      {/* ANALYTICS & CHARTS SECTION */}
       {(activeTab === 'split' || activeTab === 'analytics') && (
         <section className="analytics-grid">
-          {/* Interactive SVG Donut Chart */}
           <div className="card">
             <h2>🍩 Category Spending Breakdown</h2>
             {donutSegments.length === 0 ? (
@@ -1432,7 +1612,14 @@ function App() {
             ) : (
               <div className="donut-wrapper">
                 <svg viewBox="0 0 160 160" className="donut-svg">
-                  <circle cx="80" cy="80" r="58" fill="none" stroke="var(--border)" strokeWidth="22" />
+                  <circle
+                    cx="80"
+                    cy="80"
+                    r="58"
+                    fill="none"
+                    stroke="var(--border)"
+                    strokeWidth="22"
+                  />
                   {donutSegments.map((seg) => (
                     <circle
                       key={seg.id}
@@ -1482,20 +1669,22 @@ function App() {
             )}
           </div>
 
-          {/* 50 / 30 / 20 Rule Analyzer */}
           <div className="card">
             <h2>⚖️ 50 / 30 / 20 Rule Check</h2>
             <p className="muted-sm">
-              Ideal benchmark: 50% Needs, 30% Wants, 20% Savings of your {formatMoney(numPaycheck)} paycheck.
+              Ideal benchmark: 50% Needs, 30% Wants, 20% Savings of your {formatMoney(numPaycheck)}{' '}
+              paycheck.
             </p>
             {numPaycheck <= 0 ? (
-              <p className="muted-sm">Enter your monthly paycheck above to unlock 50/30/20 analysis.</p>
+              <p className="muted-sm">
+                Enter your monthly paycheck above to unlock 50/30/20 analysis.
+              </p>
             ) : (
               <div className="rule-bars">
                 {[
-                  { label: 'Needs (Target ≤ 50%)', val: needsTotal, target: 50, color: '#2563eb' },
-                  { label: 'Wants (Target ≤ 30%)', val: wantsTotal, target: 30, color: '#7c3aed' },
-                  { label: 'Savings (Target ≥ 20%)', val: numMonthlySavings, target: 20, color: '#16a34a' },
+                  { label: 'Needs (Target ≤ 50%)', val: needsTotal, color: '#2563eb' },
+                  { label: 'Wants (Target ≤ 30%)', val: wantsTotal, color: '#7c3aed' },
+                  { label: 'Savings (Target ≥ 20%)', val: numMonthlySavings, color: '#16a34a' },
                 ].map((row) => {
                   const pct = Math.round((row.val / numPaycheck) * 100);
                   return (
@@ -1519,10 +1708,11 @@ function App() {
             )}
           </div>
 
-          {/* 6-Month Visual Trend */}
           <div className="card">
             <h2>📊 6-Month Paid vs. Unpaid Trend</h2>
-            <p className="muted-sm">Click any month bar to jump directly to that month's calendar.</p>
+            <p className="muted-sm">
+              Click any month bar to jump directly to that month's calendar.
+            </p>
             <div className="trend-chart">
               {(() => {
                 const maxVal = Math.max(
@@ -1538,7 +1728,9 @@ function App() {
                       className={`trend-col ${m.monthKey === selectedMonth ? 'current' : ''}`}
                       onClick={() => setSelectedMonth(m.monthKey)}
                     >
-                      <span className="trend-val">{m.total > 0 ? formatMoneyShort(m.total) : '-'}</span>
+                      <span className="trend-val">
+                        {m.total > 0 ? formatMoneyShort(m.total) : '-'}
+                      </span>
                       <div className="trend-bar-stack">
                         {unpaidHeight > 0 && (
                           <div
@@ -1565,11 +1757,13 @@ function App() {
         </section>
       )}
 
-      {/* FULL MASTER BILLS LEDGER (Shown in 'split' tab) */}
+      {/* FULL MASTER BILLS LEDGER */}
       {activeTab === 'split' && (
         <section className="card">
           <div className="ledger-header">
-            <h2>📋 {formatMonthLabel(selectedMonth)} Complete Bill Ledger ({visibleExpenses.length})</h2>
+            <h2>
+              📋 {formatMonthLabel(selectedMonth)} Complete Bill Ledger ({visibleExpenses.length})
+            </h2>
 
             <div className="ledger-controls">
               <input
@@ -1649,7 +1843,9 @@ function App() {
                           >
                             {item.paid ? '✓ Paid' : overdue ? '! Overdue' : 'Unpaid'}
                           </span>
-                          {item.recurring !== false && <span className="recurring-tag">🔁 Monthly</span>}
+                          {item.recurring !== false && (
+                            <span className="recurring-tag">🔁 Monthly</span>
+                          )}
                         </div>
                         <div className="bill-meta">
                           <span
@@ -1777,7 +1973,11 @@ function App() {
               </div>
 
               <div className="modal-actions">
-                <button type="button" className="btn-secondary" onClick={() => setEditingBill(null)}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setEditingBill(null)}
+                >
                   Cancel
                 </button>
                 <button type="submit" className="btn-primary">
