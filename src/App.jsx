@@ -42,6 +42,12 @@ function shiftMonth(monthKey, delta) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 }
 
+function monthDiff(fromKey, toKey) {
+  const [y1, m1] = fromKey.split('-').map(Number);
+  const [y2, m2] = toKey.split('-').map(Number);
+  return (y2 - y1) * 12 + (m2 - m1);
+}
+
 function formatMonthLabel(monthKey) {
   const [year, month] = monthKey.split('-').map(Number);
   const date = new Date(year, month - 1, 1);
@@ -49,6 +55,12 @@ function formatMonthLabel(monthKey) {
 }
 
 function formatShortMonth(monthKey) {
+  const [year, month] = monthKey.split('-').map(Number);
+  const date = new Date(year, month - 1, 1);
+  return date.toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
+}
+
+function formatMonthOnly(monthKey) {
   const [year, month] = monthKey.split('-').map(Number);
   const date = new Date(year, month - 1, 1);
   return date.toLocaleDateString('en-US', { month: 'short' });
@@ -78,6 +90,47 @@ function mapLegacyCategoryName(typeName, categories) {
   return partial ? partial.id : 'other';
 }
 
+// Expand a Future Plan into monthly scheduled payment occurrences
+function expandPlanOccurrences(plan) {
+  const count =
+    plan.planType === 'installment'
+      ? Math.max(2, Number(plan.installmentsCount) || 2)
+      : 1;
+  const total = Number(plan.totalAmount) || 0;
+  const baseInstallment = Number((total / count).toFixed(2));
+  const paidList = Array.isArray(plan.paidInstallments) ? plan.paidInstallments : [];
+  const occurrences = [];
+
+  for (let i = 0; i < count; i++) {
+    const mKey = shiftMonth(plan.startMonth, i);
+    const maxDay = getDaysInMonth(mKey);
+    const clampedDay = Math.min(maxDay, Math.max(1, Number(plan.dueDay) || 1));
+    const amount =
+      i === count - 1
+        ? Number((total - baseInstallment * (count - 1)).toFixed(2))
+        : baseInstallment;
+
+    occurrences.push({
+      uid: `${plan.id}-${i}`,
+      planId: plan.id,
+      occIndex: i,
+      totalCount: count,
+      planType: plan.planType,
+      title: count > 1 ? `${plan.title} (${i + 1}/${count})` : plan.title,
+      rawTitle: plan.title,
+      categoryId: plan.categoryId,
+      monthKey: mKey,
+      dueDay: clampedDay,
+      amount,
+      paid: paidList.includes(i),
+      priority: plan.priority || 'essential',
+      note: plan.note || '',
+    });
+  }
+
+  return occurrences;
+}
+
 const DEFAULT_SETTINGS = {
   currency: '€',
   themeMode: 'light',
@@ -90,6 +143,22 @@ function loadInitialState() {
   const currentMonth = getCurrentMonthKey();
 
   try {
+    // 1. Check v4 storage
+    const rawV4 = localStorage.getItem('money_manager_v4');
+    if (rawV4) {
+      const parsed = JSON.parse(rawV4);
+      if (parsed && parsed.monthsData) {
+        return {
+          settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+          savingsGoal: parsed.savingsGoal ?? '',
+          currentSaved: parsed.currentSaved ?? '',
+          monthsData: parsed.monthsData,
+          futurePlans: Array.isArray(parsed.futurePlans) ? parsed.futurePlans : [],
+        };
+      }
+    }
+
+    // 2. Migrate v3 storage seamlessly
     const rawV3 = localStorage.getItem('money_manager_v3');
     if (rawV3) {
       const parsed = JSON.parse(rawV3);
@@ -99,10 +168,12 @@ function loadInitialState() {
           savingsGoal: parsed.savingsGoal ?? '',
           currentSaved: parsed.currentSaved ?? '',
           monthsData: parsed.monthsData,
+          futurePlans: [],
         };
       }
     }
 
+    // 3. Migrate v2 storage seamlessly
     const rawV2 = localStorage.getItem('money_manager_v2');
     if (rawV2) {
       const v2 = JSON.parse(rawV2);
@@ -140,34 +211,7 @@ function loadInitialState() {
                 expenses: [],
               },
             },
-      };
-    }
-
-    const rawV1 = localStorage.getItem('money_manager_v1');
-    if (rawV1) {
-      const v1 = JSON.parse(rawV1);
-      return {
-        settings: DEFAULT_SETTINGS,
-        savingsGoal: v1.savingsGoal ?? '',
-        currentSaved: v1.currentSaved ?? '',
-        monthsData: {
-          [currentMonth]: {
-            paycheck: v1.paycheck ?? '',
-            monthlyBudget: v1.monthlyBudget ?? '',
-            monthlySavingsPlan: v1.monthlySavingsPlan ?? '',
-            payday: 1,
-            expenses: (v1.expenses || []).map((exp) => ({
-              id: exp.id || Date.now() + Math.random(),
-              name: exp.name,
-              categoryId: mapLegacyCategoryName(exp.type, DEFAULT_CATEGORIES),
-              amount: Number(exp.amount) || 0,
-              dueDay: exp.dueDay ? Number(exp.dueDay) : 1,
-              paid: Boolean(exp.paid),
-              recurring: true,
-              note: '',
-            })),
-          },
-        },
+        futurePlans: [],
       };
     }
   } catch {
@@ -187,6 +231,7 @@ function loadInitialState() {
         expenses: [],
       },
     },
+    futurePlans: [],
   };
 }
 
@@ -197,18 +242,19 @@ function App() {
   const [settings, setSettings] = useState(initial.settings);
   const [selectedMonth, setSelectedMonth] = useState(todayInfo.monthKey);
   const [monthsData, setMonthsData] = useState(initial.monthsData);
+  const [futurePlans, setFuturePlans] = useState(initial.futurePlans);
   const [savingsGoal, setSavingsGoal] = useState(initial.savingsGoal);
   const [currentSaved, setCurrentSaved] = useState(initial.currentSaved);
 
   // UI Navigation, Panels & Safe Two-Click Resets
-  const [activeTab, setActiveTab] = useState('split'); // 'split' | 'calendar' | 'analytics'
+  const [activeTab, setActiveTab] = useState('split'); // 'split' | 'future' | 'calendar' | 'analytics'
   const [selectedDay, setSelectedDay] = useState(todayInfo.day);
   const [showCustomizer, setShowCustomizer] = useState(false);
   const [celebrationMsg, setCelebrationMsg] = useState('');
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [confirmClearMonth, setConfirmClearMonth] = useState(false);
 
-  // Add Bill Form States
+  // Add Regular Monthly Bill Form States
   const [billName, setBillName] = useState('');
   const [billCategoryId, setBillCategoryId] = useState(
     initial.settings.categories[0]?.id || 'housing'
@@ -219,7 +265,20 @@ function App() {
   const [billRecurring, setBillRecurring] = useState(true);
   const [billNote, setBillNote] = useState('');
 
-  // Inline Edit Bill State
+  // Add Future Plan Form States
+  const [planTitle, setPlanTitle] = useState('');
+  const [planType, setPlanType] = useState('one-time'); // 'one-time' | 'installment' | 'sinking'
+  const [planCategoryId, setPlanCategoryId] = useState(
+    initial.settings.categories[0]?.id || 'housing'
+  );
+  const [planAmount, setPlanAmount] = useState('');
+  const [planStartMonth, setPlanStartMonth] = useState(shiftMonth(todayInfo.monthKey, 1));
+  const [planDueDay, setPlanDueDay] = useState('15');
+  const [planInstallments, setPlanInstallments] = useState('3');
+  const [planPriority, setPlanPriority] = useState('essential'); // 'essential' | 'flexible'
+  const [planNote, setPlanNote] = useState('');
+
+  // Inline Edit Regular Bill State
   const [editingBill, setEditingBill] = useState(null);
 
   // Custom Category Creator States
@@ -234,18 +293,19 @@ function App() {
   const [filterStatus, setFilterStatus] = useState('All');
   const [sortBy, setSortBy] = useState('dueDay');
 
-  // Sync to localStorage
+  // Persist to localStorage
   useEffect(() => {
     localStorage.setItem(
-      'money_manager_v3',
+      'money_manager_v4',
       JSON.stringify({
         settings,
         savingsGoal,
         currentSaved,
         monthsData,
+        futurePlans,
       })
     );
-  }, [settings, savingsGoal, currentSaved, monthsData]);
+  }, [settings, savingsGoal, currentSaved, monthsData, futurePlans]);
 
   // Apply Dark/Light theme and dynamic Accent Color
   useEffect(() => {
@@ -253,7 +313,7 @@ function App() {
     document.documentElement.style.setProperty('--accent', settings.accentColor);
   }, [settings.themeMode, settings.accentColor]);
 
-  // Auto-cancel unconfirmed reset buttons after 4 seconds
+  // Auto-cancel unconfirmed reset buttons after 4s
   useEffect(() => {
     if (!confirmResetAll) return;
     const t = setTimeout(() => setConfirmResetAll(false), 4000);
@@ -348,19 +408,61 @@ function App() {
   const formatMoney = (val) => `${cur}${Number(val || 0).toFixed(2)}`;
   const formatMoneyShort = (val) => `${cur}${Math.round(Number(val || 0))}`;
 
-  // Core Financial Math
+  // Expand all future payment plans into monthly occurrences
+  const allFutureOccurrences = useMemo(() => {
+    return futurePlans.flatMap((plan) => expandPlanOccurrences(plan));
+  }, [futurePlans]);
+
+  // Future plan occurrences landing in the currently selected month
+  const selectedMonthPlanned = useMemo(() => {
+    return allFutureOccurrences.filter((occ) => occ.monthKey === selectedMonth);
+  }, [allFutureOccurrences, selectedMonth]);
+
+  // Upcoming unpaid future payments from today onward (sorted chronologically)
+  const upcomingFutureRadar = useMemo(() => {
+    return allFutureOccurrences
+      .filter((occ) => {
+        if (occ.paid) return false;
+        if (occ.monthKey > todayInfo.monthKey) return true;
+        if (occ.monthKey === todayInfo.monthKey && occ.dueDay >= todayInfo.day) return true;
+        return false;
+      })
+      .sort((a, b) =>
+        a.monthKey !== b.monthKey
+          ? a.monthKey.localeCompare(b.monthKey)
+          : a.dueDay - b.dueDay
+      );
+  }, [allFutureOccurrences, todayInfo.monthKey, todayInfo.day]);
+
+  const totalFutureUnpaidCommitment = useMemo(() => {
+    return allFutureOccurrences
+      .filter((occ) => !occ.paid)
+      .reduce((sum, occ) => sum + occ.amount, 0);
+  }, [allFutureOccurrences]);
+
+  // Core Financial Math for Selected Month (includes both regular bills & scheduled future items)
   const numPaycheck = Number(paycheck) || 0;
   const numBudget = Number(monthlyBudget) || 0;
   const numMonthlySavings = Number(monthlySavingsPlan) || 0;
   const numGoal = Number(savingsGoal) || 0;
   const numSaved = Number(currentSaved) || 0;
 
-  const totalExpenses = expenses.reduce((sum, item) => sum + item.amount, 0);
+  const regularBillsTotal = expenses.reduce((sum, item) => sum + item.amount, 0);
+  const plannedMonthTotal = selectedMonthPlanned.reduce((sum, occ) => sum + occ.amount, 0);
+  const totalExpenses = regularBillsTotal + plannedMonthTotal;
+
+  const paidRegularTotal = expenses
+    .filter((item) => item.paid)
+    .reduce((sum, item) => sum + item.amount, 0);
+  const paidPlannedTotal = selectedMonthPlanned
+    .filter((occ) => occ.paid)
+    .reduce((sum, occ) => sum + occ.amount, 0);
+
+  const paidTotal = paidRegularTotal + paidPlannedTotal;
+  const unpaidTotal = totalExpenses - paidTotal;
+
   const paidExpenses = expenses.filter((item) => item.paid);
   const unpaidExpenses = expenses.filter((item) => !item.paid);
-
-  const paidTotal = paidExpenses.reduce((sum, item) => sum + item.amount, 0);
-  const unpaidTotal = unpaidExpenses.reduce((sum, item) => sum + item.amount, 0);
 
   const isPastMonth = selectedMonth < todayInfo.monthKey;
   const isCurrentMonth = selectedMonth === todayInfo.monthKey;
@@ -373,7 +475,10 @@ function App() {
   };
 
   const overdueExpenses = expenses.filter(isBillOverdue);
-  const overdueTotal = overdueExpenses.reduce((sum, b) => sum + b.amount, 0);
+  const overduePlanned = selectedMonthPlanned.filter((occ) => isBillOverdue(occ));
+  const overdueTotal =
+    overdueExpenses.reduce((sum, b) => sum + b.amount, 0) +
+    overduePlanned.reduce((sum, o) => sum + o.amount, 0);
 
   const budgetRemaining = numBudget - totalExpenses;
   const isOverBudget = numBudget > 0 && totalExpenses > numBudget;
@@ -385,7 +490,7 @@ function App() {
   // Payday countdown helper
   const paydayStatusText = useMemo(() => {
     if (!isCurrentMonth) {
-      return `Payday: ${formatShortMonth(selectedMonth)} ${effectivePayday}`;
+      return `Payday: ${formatMonthOnly(selectedMonth)} ${effectivePayday}`;
     }
     if (todayInfo.day === effectivePayday) {
       return '🎉 Today is Payday!';
@@ -398,7 +503,7 @@ function App() {
     const nextPayday = Math.min(getDaysInMonth(nextMonthKey), effectivePayday);
     const daysLeftThisMonth = daysInSelectedMonth - todayInfo.day;
     const totalWait = daysLeftThisMonth + nextPayday;
-    return `Next Payday: ${formatShortMonth(nextMonthKey)} ${nextPayday} (in ${totalWait}d)`;
+    return `Next Payday: ${formatMonthOnly(nextMonthKey)} ${nextPayday} (in ${totalWait}d)`;
   }, [isCurrentMonth, selectedMonth, effectivePayday, todayInfo.day, daysInSelectedMonth]);
 
   // Savings Goal Math
@@ -426,8 +531,9 @@ function App() {
       if (!isOverBudget) score += 15;
       else score -= 15;
     }
-    if (overdueExpenses.length === 0 && expenses.length > 0) score += 10;
-    else score -= overdueExpenses.length * 5;
+    const totalOverdueCount = overdueExpenses.length + overduePlanned.length;
+    if (totalOverdueCount === 0 && totalExpenses > 0) score += 10;
+    else score -= totalOverdueCount * 5;
     return Math.max(0, Math.min(100, score));
   }, [
     numPaycheck,
@@ -436,18 +542,28 @@ function App() {
     numBudget,
     isOverBudget,
     overdueExpenses.length,
-    expenses.length,
+    overduePlanned.length,
+    totalExpenses,
   ]);
 
-  // 50 / 30 / 20 Rule Breakdown
-  const needsTotal = expenses
-    .filter((b) => getCategoryById(b.categoryId).bucket === 'needs')
-    .reduce((s, b) => s + b.amount, 0);
-  const wantsTotal = expenses
-    .filter((b) => getCategoryById(b.categoryId).bucket === 'wants')
-    .reduce((s, b) => s + b.amount, 0);
+  // 50 / 30 / 20 Rule Breakdown (includes regular bills + planned future payments)
+  const needsTotal =
+    expenses
+      .filter((b) => getCategoryById(b.categoryId).bucket === 'needs')
+      .reduce((s, b) => s + b.amount, 0) +
+    selectedMonthPlanned
+      .filter((o) => getCategoryById(o.categoryId).bucket === 'needs')
+      .reduce((s, o) => s + o.amount, 0);
 
-  // Calendar Grid Cells
+  const wantsTotal =
+    expenses
+      .filter((b) => getCategoryById(b.categoryId).bucket === 'wants')
+      .reduce((s, b) => s + b.amount, 0) +
+    selectedMonthPlanned
+      .filter((o) => getCategoryById(o.categoryId).bucket === 'wants')
+      .reduce((s, o) => s + o.amount, 0);
+
+  // Calendar Grid Cells (combines Regular Bills + Future Planned Payments on each date)
   const calendarCells = useMemo(() => {
     const totalDays = getDaysInMonth(selectedMonth);
     const leadingBlanks = getFirstWeekdayMondayStart(selectedMonth);
@@ -456,35 +572,56 @@ function App() {
       cells.push({ type: 'blank', key: `blank-${i}` });
     }
     for (let day = 1; day <= totalDays; day++) {
-      const dayBills = expenses.filter((b) => (b.dueDay || 1) === day);
+      const dayRegularBills = expenses
+        .filter((b) => (b.dueDay || 1) === day)
+        .map((b) => ({ ...b, isPlannedFuture: false }));
+      const dayPlannedItems = selectedMonthPlanned
+        .filter((occ) => occ.dueDay === day)
+        .map((occ) => ({
+          id: occ.uid,
+          planId: occ.planId,
+          occIndex: occ.occIndex,
+          name: occ.title,
+          categoryId: occ.categoryId,
+          amount: occ.amount,
+          dueDay: occ.dueDay,
+          paid: occ.paid,
+          isPlannedFuture: true,
+        }));
+
+      const combined = [...dayRegularBills, ...dayPlannedItems];
       cells.push({
         type: 'day',
         key: `day-${day}`,
         day,
-        bills: dayBills,
+        bills: combined,
         isToday: isCurrentMonth && day === todayInfo.day,
         isPayday: effectivePayday === day,
       });
     }
     return cells;
-  }, [selectedMonth, expenses, isCurrentMonth, todayInfo.day, effectivePayday]);
+  }, [selectedMonth, expenses, selectedMonthPlanned, isCurrentMonth, todayInfo.day, effectivePayday]);
 
-  const selectedDayBills = expenses.filter((b) => (b.dueDay || 1) === selectedDay);
+  const selectedDayRegularBills = expenses.filter((b) => (b.dueDay || 1) === selectedDay);
+  const selectedDayPlannedItems = selectedMonthPlanned.filter((occ) => occ.dueDay === selectedDay);
 
   // Category Breakdown for Donut Chart
   const categoryBreakdown = useMemo(() => {
     return settings.categories
       .map((cat) => {
-        const sum = expenses
+        const regSum = expenses
           .filter((item) => item.categoryId === cat.id)
           .reduce((acc, item) => acc + item.amount, 0);
-        return { ...cat, sum };
+        const planSum = selectedMonthPlanned
+          .filter((occ) => occ.categoryId === cat.id)
+          .reduce((acc, occ) => acc + occ.amount, 0);
+        return { ...cat, sum: regSum + planSum };
       })
       .filter((cat) => cat.sum > 0)
       .sort((a, b) => b.sum - a.sum);
-  }, [settings.categories, expenses]);
+  }, [settings.categories, expenses, selectedMonthPlanned]);
 
-  // 6-Month Trend Data
+  // 6-Month Past Trend Data
   const sixMonthTrend = useMemo(() => {
     const keys = [];
     for (let i = -5; i <= 0; i++) {
@@ -493,18 +630,74 @@ function App() {
     return keys.map((mKey) => {
       const mData = monthsData[mKey];
       const mExpenses = mData?.expenses || [];
-      const total = mExpenses.reduce((s, b) => s + b.amount, 0);
-      const paid = mExpenses.filter((b) => b.paid).reduce((s, b) => s + b.amount, 0);
+      const mPlanned = allFutureOccurrences.filter((occ) => occ.monthKey === mKey);
+
+      const total =
+        mExpenses.reduce((s, b) => s + b.amount, 0) +
+        mPlanned.reduce((s, o) => s + o.amount, 0);
+      const paid =
+        mExpenses.filter((b) => b.paid).reduce((s, b) => s + b.amount, 0) +
+        mPlanned.filter((o) => o.paid).reduce((s, o) => s + o.amount, 0);
+
       return {
         monthKey: mKey,
-        label: formatShortMonth(mKey),
+        label: formatMonthOnly(mKey),
         total,
         paid,
         unpaid: total - paid,
         paycheck: Number(mData?.paycheck) || 0,
       };
     });
-  }, [selectedMonth, monthsData]);
+  }, [selectedMonth, monthsData, allFutureOccurrences]);
+
+  // 6-Month Forward Cash-Flow Forecast (Starting from Selected Month)
+  const forwardForecast = useMemo(() => {
+    const baselinePaycheck = numPaycheck;
+    const baselineSavings = numMonthlySavings;
+    const baselineRecurring = expenses
+      .filter((b) => b.recurring !== false)
+      .reduce((s, b) => s + b.amount, 0);
+
+    const rows = [];
+    for (let i = 0; i < 6; i++) {
+      const mKey = shiftMonth(selectedMonth, i);
+      const storedMonth = monthsData[mKey];
+
+      const projPaycheck =
+        storedMonth && storedMonth.paycheck !== ''
+          ? Number(storedMonth.paycheck) || 0
+          : baselinePaycheck;
+
+      const projSavings =
+        storedMonth && storedMonth.monthlySavingsPlan !== ''
+          ? Number(storedMonth.monthlySavingsPlan) || 0
+          : baselineSavings;
+
+      const projBills =
+        storedMonth && storedMonth.expenses && storedMonth.expenses.length > 0
+          ? storedMonth.expenses.reduce((s, b) => s + b.amount, 0)
+          : baselineRecurring;
+
+      const monthPlannedItems = allFutureOccurrences.filter((occ) => occ.monthKey === mKey);
+      const projFutureExpenses = monthPlannedItems.reduce((s, o) => s + o.amount, 0);
+
+      const projectedLeftover = projPaycheck - projBills - projFutureExpenses - projSavings;
+
+      rows.push({
+        monthKey: mKey,
+        label: formatMonthLabel(mKey),
+        shortLabel: formatShortMonth(mKey),
+        projPaycheck,
+        projBills,
+        projFutureExpenses,
+        projSavings,
+        projectedLeftover,
+        plannedItems: monthPlannedItems,
+        isEstimated: !storedMonth || storedMonth.expenses.length === 0,
+      });
+    }
+    return rows;
+  }, [selectedMonth, monthsData, numPaycheck, numMonthlySavings, expenses, allFutureOccurrences]);
 
   // Handlers
   const handleSelectCalendarDay = (day) => {
@@ -542,6 +735,57 @@ function App() {
         ? `Added & marked "${cleanName}" as Paid!`
         : `Scheduled "${cleanName}" for Day ${clampedDay}`
     );
+  };
+
+  const handleAddFuturePlan = (e) => {
+    e.preventDefault();
+    const cleanTitle = planTitle.trim();
+    const numericTotal = Number(planAmount);
+    if (!cleanTitle || numericTotal <= 0 || !planStartMonth) return;
+
+    const newPlan = {
+      id: Date.now(),
+      title: cleanTitle,
+      planType,
+      categoryId: planCategoryId,
+      totalAmount: numericTotal,
+      startMonth: planStartMonth,
+      dueDay: Math.min(31, Math.max(1, Number(planDueDay) || 1)),
+      installmentsCount: planType === 'installment' ? Math.max(2, Number(planInstallments) || 2) : 1,
+      paidInstallments: [],
+      priority: planPriority,
+      note: planNote.trim(),
+    };
+
+    setFuturePlans([newPlan, ...futurePlans]);
+    setPlanTitle('');
+    setPlanAmount('');
+    setPlanNote('');
+    triggerCelebration(
+      planType === 'installment'
+        ? `Scheduled ${newPlan.installmentsCount}x installments for "${cleanTitle}"!`
+        : `Added future expense "${cleanTitle}" for ${formatMonthLabel(planStartMonth)}!`
+    );
+  };
+
+  const toggleFutureOccurrencePaid = (planId, occIndex) => {
+    setFuturePlans((prev) =>
+      prev.map((plan) => {
+        if (plan.id !== planId) return plan;
+        const paidList = Array.isArray(plan.paidInstallments) ? plan.paidInstallments : [];
+        const exists = paidList.includes(occIndex);
+        const updatedPaid = exists
+          ? paidList.filter((idx) => idx !== occIndex)
+          : [...paidList, occIndex];
+        return { ...plan, paidInstallments: updatedPaid };
+      })
+    );
+    triggerCelebration('Updated future payment status!');
+  };
+
+  const deleteFuturePlan = (planId) => {
+    setFuturePlans((prev) => prev.filter((p) => p.id !== planId));
+    triggerCelebration('Removed future plan.');
   };
 
   const togglePaid = (id) => {
@@ -657,6 +901,7 @@ function App() {
     };
     updateSettings({ categories: [...settings.categories, newCat] });
     setBillCategoryId(newCat.id);
+    setPlanCategoryId(newCat.id);
     setNewCatName('');
     triggerCelebration(`Added category "${newCat.name}"`);
   };
@@ -666,6 +911,7 @@ function App() {
     const remaining = settings.categories.filter((c) => c.id !== catId);
     updateSettings({ categories: remaining });
     if (billCategoryId === catId) setBillCategoryId(remaining[0].id);
+    if (planCategoryId === catId) setPlanCategoryId(remaining[0].id);
   };
 
   const handleDepositMonthlySavings = () => {
@@ -682,7 +928,7 @@ function App() {
   // Export & Import Backups
   const handleExportJSON = () => {
     const blob = new Blob(
-      [JSON.stringify({ settings, savingsGoal, currentSaved, monthsData }, null, 2)],
+      [JSON.stringify({ settings, savingsGoal, currentSaved, monthsData, futurePlans }, null, 2)],
       { type: 'application/json' }
     );
     const url = URL.createObjectURL(blob);
@@ -705,6 +951,7 @@ function App() {
           setSavingsGoal(parsed.savingsGoal ?? '');
           setCurrentSaved(parsed.currentSaved ?? '');
           setMonthsData(parsed.monthsData);
+          setFuturePlans(Array.isArray(parsed.futurePlans) ? parsed.futurePlans : []);
           triggerCelebration('Backup restored successfully!');
         }
       } catch {
@@ -718,39 +965,54 @@ function App() {
     const headers = [
       'Month',
       'Due Day',
-      'Bill Name',
+      'Name',
+      'Type',
       'Category',
       'Amount',
       'Status',
-      'Recurring',
       'Note',
     ];
-    const rows = expenses.map((b) => [
+    const regRows = expenses.map((b) => [
       selectedMonth,
       b.dueDay || 1,
       `"${b.name.replace(/"/g, '""')}"`,
+      'Monthly Bill',
       `"${getCategoryById(b.categoryId).name}"`,
       b.amount.toFixed(2),
       b.paid ? 'Paid' : 'Unpaid',
-      b.recurring !== false ? 'Yes' : 'No',
       `"${(b.note || '').replace(/"/g, '""')}"`,
     ]);
-    const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const planRows = selectedMonthPlanned.map((o) => [
+      selectedMonth,
+      o.dueDay,
+      `"${o.title.replace(/"/g, '""')}"`,
+      'Future Plan',
+      `"${getCategoryById(o.categoryId).name}"`,
+      o.amount.toFixed(2),
+      o.paid ? 'Paid' : 'Unpaid',
+      `"${(o.note || '').replace(/"/g, '""')}"`,
+    ]);
+    const csv = [headers.join(','), ...[...regRows, ...planRows].map((r) => r.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `bills-${selectedMonth}.csv`;
+    a.download = `bills-and-plans-${selectedMonth}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
   const handleLoadRichDemo = () => {
     const lastMonth = shiftMonth(todayInfo.monthKey, -1);
+    const nextMonth = shiftMonth(todayInfo.monthKey, 1);
+    const twoMonthsAhead = shiftMonth(todayInfo.monthKey, 2);
+    const threeMonthsAhead = shiftMonth(todayInfo.monthKey, 3);
+
     setSelectedMonth(todayInfo.monthKey);
     setSavingsGoal(12000);
     setCurrentSaved(4850);
     setConfirmResetAll(false);
+
     setMonthsData((prev) => ({
       ...prev,
       [lastMonth]: {
@@ -778,11 +1040,53 @@ function App() {
           { id: 204, name: 'Gym & Sports Pass', categoryId: 'health', amount: 55, dueDay: 15, paid: false, recurring: true, note: '' },
           { id: 205, name: 'Weekly Groceries Budget', categoryId: 'groceries', amount: 420, dueDay: 20, paid: false, recurring: true, note: '' },
           { id: 206, name: 'Fuel & Transit', categoryId: 'transport', amount: 145, dueDay: 24, paid: false, recurring: true, note: '' },
-          { id: 207, name: 'Concert & Weekend Out', categoryId: 'fun', amount: 120, dueDay: 28, paid: false, recurring: false, note: 'One-time event' },
         ],
       },
     }));
-    triggerCelebration('Loaded 2-Month Demo! Click "Clear All Data" anytime to wipe it.');
+
+    setFuturePlans([
+      {
+        id: 901,
+        title: 'Mac / Tech Upgrade Installments',
+        planType: 'installment',
+        categoryId: 'subs',
+        totalAmount: 900,
+        startMonth: nextMonth,
+        dueDay: 10,
+        installmentsCount: 3,
+        paidInstallments: [],
+        priority: 'flexible',
+        note: '0% interest 3-month split',
+      },
+      {
+        id: 902,
+        title: 'Annual Car Insurance & Tax',
+        planType: 'sinking',
+        categoryId: 'transport',
+        totalAmount: 360,
+        startMonth: twoMonthsAhead,
+        dueDay: 18,
+        installmentsCount: 1,
+        paidInstallments: [],
+        priority: 'essential',
+        note: 'Yearly renewal',
+      },
+      {
+        id: 903,
+        title: 'Weekend Trip & Flights',
+        planType: 'one-time',
+        categoryId: 'fun',
+        totalAmount: 480,
+        startMonth: threeMonthsAhead,
+        dueDay: 5,
+        installmentsCount: 1,
+        paidInstallments: [],
+        priority: 'flexible',
+        note: 'Hotel + flights booking',
+      },
+    ]);
+
+    triggerCelebration('Loaded Full Demo with Future Plans! Open "🔮 Future Plan & Forecast" to explore.');
   };
 
   // Safe two-step wipe of current month only
@@ -802,10 +1106,10 @@ function App() {
       },
     }));
     setConfirmClearMonth(false);
-    triggerCelebration(`Cleared all bills & plan for ${formatMonthLabel(selectedMonth)}.`);
+    triggerCelebration(`Cleared bills & plan for ${formatMonthLabel(selectedMonth)}.`);
   };
 
-  // Safe two-step wipe of ALL months & demo data
+  // Safe two-step wipe of ALL months, future plans & demo data
   const handleResetAll = () => {
     if (!confirmResetAll) {
       setConfirmResetAll(true);
@@ -823,16 +1127,18 @@ function App() {
         expenses: [],
       },
     });
+    setFuturePlans([]);
     setSavingsGoal('');
     setCurrentSaved('');
     setConfirmResetAll(false);
     localStorage.removeItem('money_manager_v1');
     localStorage.removeItem('money_manager_v2');
     localStorage.removeItem('money_manager_v3');
-    triggerCelebration('All data cleared! You have a completely clean slate.');
+    localStorage.removeItem('money_manager_v4');
+    triggerCelebration('All data & future plans cleared! Clean slate ready.');
   };
 
-  // Filtered & Sorted Bills
+  // Filtered & Sorted Regular Bills
   const visibleExpenses = useMemo(() => {
     return expenses
       .filter((item) => {
@@ -887,7 +1193,7 @@ function App() {
           <div className="brand-logo">💎</div>
           <div>
             <h1>Wealth & Bill Calendar Studio</h1>
-            <p>Visual calendar tracking, custom categories, cash-flow analytics & savings goals.</p>
+            <p>Visual calendar, future expense forecasting, installments & cash-flow planning.</p>
           </div>
         </div>
 
@@ -912,7 +1218,7 @@ function App() {
           </button>
 
           <button type="button" className="btn-secondary" onClick={handleLoadRichDemo}>
-            ✨ Load 2-Month Demo
+            ✨ Load Full Demo
           </button>
 
           <button
@@ -1037,7 +1343,7 @@ function App() {
             <div className="customizer-box">
               <h3>💾 Data Backup & Export</h3>
               <p className="muted-sm">
-                Export your calendar and bills to transfer between Mac and iPhone, or download a CSV for Excel/Numbers.
+                Export all months, future plans, and settings to move between Mac and iPhone, or export CSV.
               </p>
               <div className="backup-buttons">
                 <button type="button" className="btn-secondary" onClick={handleExportJSON}>
@@ -1117,8 +1423,8 @@ function App() {
             title="Clear only this month's bills and plan"
           >
             {confirmClearMonth
-              ? `⚠️ Confirm Clear ${formatShortMonth(selectedMonth)}`
-              : `🧹 Clear ${formatShortMonth(selectedMonth)}`}
+              ? `⚠️ Confirm Clear ${formatMonthOnly(selectedMonth)}`
+              : `🧹 Clear ${formatMonthOnly(selectedMonth)}`}
           </button>
         </div>
 
@@ -1129,6 +1435,13 @@ function App() {
             onClick={() => setActiveTab('split')}
           >
             📅 Calendar + Bills
+          </button>
+          <button
+            type="button"
+            className={activeTab === 'future' ? 'tab-btn active' : 'tab-btn'}
+            onClick={() => setActiveTab('future')}
+          >
+            🔮 Future Plan & Forecast ({upcomingFutureRadar.length})
           </button>
           <button
             type="button"
@@ -1150,7 +1463,7 @@ function App() {
       {/* Top Financial KPIs + Health Score */}
       <section className="kpi-grid">
         <div className="kpi-card">
-          <span className="kpi-label">Paid vs. Remaining ({formatShortMonth(selectedMonth)})</span>
+          <span className="kpi-label">Paid vs. Total ({formatMonthOnly(selectedMonth)})</span>
           <div className="kpi-main">
             <span className="text-success">{formatMoney(paidTotal)}</span>
             <span className="kpi-divider">/</span>
@@ -1166,9 +1479,7 @@ function App() {
           </div>
           <small className="kpi-sub">
             Unpaid: <strong>{formatMoney(unpaidTotal)}</strong>
-            {overdueTotal > 0 && (
-              <span className="text-danger"> • Overdue: {formatMoney(overdueTotal)}</span>
-            )}
+            {plannedMonthTotal > 0 && ` (incl. ${formatMoney(plannedMonthTotal)} planned)`}
           </small>
         </div>
 
@@ -1199,6 +1510,22 @@ function App() {
           </div>
           <small className="kpi-sub">
             <strong>{paydayStatusText}</strong>
+          </small>
+        </div>
+
+        <div
+          className="kpi-card clickable-card"
+          onClick={() => setActiveTab('future')}
+          title="Click to open Future Plan & Forecast"
+        >
+          <span className="kpi-label">🔮 Future Planned Queue</span>
+          <div className="kpi-main text-accent">{formatMoney(totalFutureUnpaidCommitment)}</div>
+          <small className="kpi-sub">
+            {upcomingFutureRadar.length > 0
+              ? `Next: ${upcomingFutureRadar[0].title} (${formatShortMonth(
+                  upcomingFutureRadar[0].monthKey
+                )})`
+              : 'Click to schedule future expenses'}
           </small>
         </div>
 
@@ -1241,9 +1568,9 @@ function App() {
             </span>
           </div>
           <small className="kpi-sub">
-            {overdueExpenses.length > 0
-              ? `${overdueExpenses.length} overdue bill(s) need attention`
-              : 'Zero overdue bills this month!'}
+            {overdueTotal > 0
+              ? `Overdue: ${formatMoney(overdueTotal)}`
+              : 'Zero overdue bills!'}
           </small>
         </div>
       </section>
@@ -1264,7 +1591,7 @@ function App() {
                 className="btn-outline-accent"
                 onClick={handleRolloverToNextMonth}
               >
-                Rollover Recurring to {formatShortMonth(shiftMonth(selectedMonth, 1))} →
+                Rollover Recurring to {formatMonthOnly(shiftMonth(selectedMonth, 1))} →
               </button>
             )}
           </div>
@@ -1361,15 +1688,375 @@ function App() {
         </div>
       </section>
 
-      {/* VISUAL CALENDAR SECTION */}
+      {/* ===================================================================== */}
+      {/* DEDICATED FUTURE PAYMENTS & CASH-FLOW FORECAST TAB                    */}
+      {/* ===================================================================== */}
+      {activeTab === 'future' && (
+        <section className="future-workspace">
+          {/* 6-Month Forward Cash-Flow Projection Table */}
+          <div className="card">
+            <div className="future-header">
+              <div>
+                <h2>🔭 6-Month Forward Cash-Flow Forecast</h2>
+                <p className="muted-sm">
+                  Projects upcoming paychecks minus recurring bills, scheduled future payments, and savings targets. Click any month to inspect its calendar.
+                </p>
+              </div>
+            </div>
+
+            <div className="forecast-grid">
+              {forwardForecast.map((row) => {
+                const isDeficit = row.projectedLeftover < 0;
+                const isTight = !isDeficit && row.projectedLeftover < row.projPaycheck * 0.1;
+
+                return (
+                  <div
+                    key={row.monthKey}
+                    className={`forecast-card ${isDeficit ? 'deficit' : isTight ? 'tight' : 'healthy'}`}
+                    onClick={() => {
+                      setSelectedMonth(row.monthKey);
+                      setActiveTab('split');
+                    }}
+                  >
+                    <div className="forecast-top">
+                      <strong>{row.label}</strong>
+                      <span
+                        className={`forecast-badge ${
+                          isDeficit ? 'bad' : isTight ? 'warn' : 'ok'
+                        }`}
+                      >
+                        {isDeficit ? '⚠️ Deficit Risk' : isTight ? '⚡ Tight' : '✓ Surplus'}
+                      </span>
+                    </div>
+
+                    <div className="forecast-lines">
+                      <div>
+                        <span>Paycheck</span>
+                        <strong className="text-success">+{formatMoneyShort(row.projPaycheck)}</strong>
+                      </div>
+                      <div>
+                        <span>Recurring Bills</span>
+                        <span>-{formatMoneyShort(row.projBills)}</span>
+                      </div>
+                      <div>
+                        <span>🔮 Future Planned</span>
+                        <strong className={row.projFutureExpenses > 0 ? 'text-accent' : ''}>
+                          -{formatMoneyShort(row.projFutureExpenses)}
+                        </strong>
+                      </div>
+                      <div>
+                        <span>Planned Savings</span>
+                        <span>-{formatMoneyShort(row.projSavings)}</span>
+                      </div>
+                    </div>
+
+                    <div className="forecast-net">
+                      <span>Projected Leftover</span>
+                      <strong className={isDeficit ? 'text-danger' : 'text-success'}>
+                        {formatMoney(row.projectedLeftover)}
+                      </strong>
+                    </div>
+
+                    {row.plannedItems.length > 0 && (
+                      <div className="forecast-pills">
+                        {row.plannedItems.map((p) => (
+                          <span key={p.uid} className="mini-plan-tag">
+                            🔮 {p.title}: {formatMoneyShort(p.amount)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Left: Schedule New Future Payment | Right: Active Plans & Sinking Funds */}
+          <div className="future-columns">
+            <div className="card">
+              <h2>➕ Plan a Future Payment or Expense</h2>
+              <p className="muted-sm">
+                Schedule one-time upcoming expenses, split big purchases into monthly installments, or calculate a monthly sinking-fund target.
+              </p>
+
+              <form className="bill-form" onSubmit={handleAddFuturePlan}>
+                <label>
+                  <span>Plan Type</span>
+                  <div className="type-selector">
+                    <button
+                      type="button"
+                      className={planType === 'one-time' ? 'type-btn active' : 'type-btn'}
+                      onClick={() => setPlanType('one-time')}
+                    >
+                      📌 One-Time
+                    </button>
+                    <button
+                      type="button"
+                      className={planType === 'installment' ? 'type-btn active' : 'type-btn'}
+                      onClick={() => setPlanType('installment')}
+                    >
+                      💳 Installments
+                    </button>
+                    <button
+                      type="button"
+                      className={planType === 'sinking' ? 'type-btn active' : 'type-btn'}
+                      onClick={() => setPlanType('sinking')}
+                    >
+                      🐷 Save-Ahead
+                    </button>
+                  </div>
+                </label>
+
+                <label>
+                  <span>Expense / Purchase Name</span>
+                  <input
+                    type="text"
+                    placeholder="e.g. Car Insurance, Laptop Split, Summer Trip"
+                    value={planTitle}
+                    onChange={(e) => setPlanTitle(e.target.value)}
+                    required
+                  />
+                </label>
+
+                <div className="form-row">
+                  <label>
+                    <span>
+                      {planType === 'installment' ? `Total Price (${cur})` : `Amount (${cur})`}
+                    </span>
+                    <input
+                      type="number"
+                      min="1"
+                      step="0.01"
+                      placeholder="600.00"
+                      value={planAmount}
+                      onChange={(e) => setPlanAmount(e.target.value)}
+                      required
+                    />
+                  </label>
+
+                  <label>
+                    <span>Category</span>
+                    <select
+                      value={planCategoryId}
+                      onChange={(e) => setPlanCategoryId(e.target.value)}
+                    >
+                      {settings.categories.map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {cat.icon} {cat.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="form-row">
+                  <label>
+                    <span>
+                      {planType === 'installment' ? 'First Payment Month' : 'Target Month'}
+                    </span>
+                    <input
+                      type="month"
+                      value={planStartMonth}
+                      onChange={(e) => setPlanStartMonth(e.target.value)}
+                      required
+                    />
+                  </label>
+
+                  <label>
+                    <span>Day of Month (1–31)</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="31"
+                      value={planDueDay}
+                      onChange={(e) => setPlanDueDay(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                {planType === 'installment' && (
+                  <label>
+                    <span>Number of Monthly Installments (2–36)</span>
+                    <input
+                      type="number"
+                      min="2"
+                      max="36"
+                      value={planInstallments}
+                      onChange={(e) => setPlanInstallments(e.target.value)}
+                    />
+                    {Number(planAmount) > 0 && Number(planInstallments) >= 2 && (
+                      <small className="calc-hint">
+                        Breakdown: <strong>{planInstallments} payments</strong> of{' '}
+                        <strong>
+                          {formatMoney(Number(planAmount) / Number(planInstallments))}
+                        </strong>
+                        /month
+                      </small>
+                    )}
+                  </label>
+                )}
+
+                {planType === 'sinking' && Number(planAmount) > 0 && planStartMonth && (
+                  <div className="sinking-preview">
+                    {(() => {
+                      const monthsAway = Math.max(1, monthDiff(todayInfo.monthKey, planStartMonth) + 1);
+                      const monthlySetAside = Number(planAmount) / monthsAway;
+                      return (
+                        <span>
+                          🐷 Save-Ahead Plan: Set aside{' '}
+                          <strong>{formatMoney(monthlySetAside)}/month</strong> across{' '}
+                          <strong>{monthsAway} month(s)</strong> to pay in full on time.
+                        </span>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                <div className="form-row">
+                  <label>
+                    <span>Priority</span>
+                    <select
+                      value={planPriority}
+                      onChange={(e) => setPlanPriority(e.target.value)}
+                    >
+                      <option value="essential">🔴 Essential / Fixed</option>
+                      <option value="flexible">🟡 Flexible / Optional</option>
+                    </select>
+                  </label>
+
+                  <label>
+                    <span>Note (Optional)</span>
+                    <input
+                      type="text"
+                      placeholder="e.g. Store, policy #..."
+                      value={planNote}
+                      onChange={(e) => setPlanNote(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <button type="submit" className="btn-primary">
+                  🔮 Add to Future Plan & Calendar
+                </button>
+              </form>
+            </div>
+
+            {/* Active Future Plans & Installment Trackers */}
+            <div className="card">
+              <h2>📋 Scheduled Future Plans & Installments ({futurePlans.length})</h2>
+              {futurePlans.length === 0 ? (
+                <p className="empty-text">
+                  No future expenses planned yet. Use the form on the left (or click{' '}
+                  <strong>✨ Load Full Demo</strong> at the top) to plan upcoming expenses,
+                  installments, or sinking funds.
+                </p>
+              ) : (
+                <div className="future-plans-list">
+                  {futurePlans.map((plan) => {
+                    const cat = getCategoryById(plan.categoryId);
+                    const occs = expandPlanOccurrences(plan);
+                    const paidCount = occs.filter((o) => o.paid).length;
+                    const paidAmt = occs.filter((o) => o.paid).reduce((s, o) => s + o.amount, 0);
+                    const monthsAway = Math.max(
+                      1,
+                      monthDiff(todayInfo.monthKey, plan.startMonth) + 1
+                    );
+
+                    return (
+                      <div
+                        key={plan.id}
+                        className="future-plan-card"
+                        style={{ borderLeftColor: cat.color }}
+                      >
+                        <div className="fp-header">
+                          <div>
+                            <div className="fp-title-row">
+                              <strong>
+                                {cat.icon} {plan.title}
+                              </strong>
+                              <span className="fp-type-badge">
+                                {plan.planType === 'installment'
+                                  ? `💳 ${occs.length}x Installments`
+                                  : plan.planType === 'sinking'
+                                  ? '🐷 Save-Ahead'
+                                  : '📌 One-Time'}
+                              </span>
+                              <span
+                                className={`priority-pill ${
+                                  plan.priority === 'essential' ? 'ess' : 'flex'
+                                }`}
+                              >
+                                {plan.priority === 'essential' ? 'Essential' : 'Flexible'}
+                              </span>
+                            </div>
+                            <small className="muted-sm">
+                              Total: <strong>{formatMoney(plan.totalAmount)}</strong> • Paid:{' '}
+                              <strong className="text-success">{formatMoney(paidAmt)}</strong> (
+                              {paidCount}/{occs.length})
+                              {plan.note && ` • ${plan.note}`}
+                            </small>
+                          </div>
+
+                          <button
+                            type="button"
+                            className="btn-delete"
+                            onClick={() => deleteFuturePlan(plan.id)}
+                            title="Delete future plan"
+                          >
+                            ✕
+                          </button>
+                        </div>
+
+                        {plan.planType === 'sinking' && paidCount === 0 && (
+                          <div className="sinking-bar-note">
+                            💡 Set aside{' '}
+                            <strong>{formatMoney(plan.totalAmount / monthsAway)}/mo</strong> for{' '}
+                            {monthsAway} month(s) until {formatMonthLabel(plan.startMonth)}.
+                          </div>
+                        )}
+
+                        <div className="occ-chips">
+                          {occs.map((occ) => (
+                            <label
+                              key={occ.uid}
+                              className={`occ-chip ${occ.paid ? 'paid' : 'unpaid'}`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={occ.paid}
+                                onChange={() =>
+                                  toggleFutureOccurrencePaid(plan.id, occ.occIndex)
+                                }
+                              />
+                              <span>
+                                {formatShortMonth(occ.monthKey)} (Day {occ.dueDay}):{' '}
+                                <strong>{formatMoney(occ.amount)}</strong>
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* ===================================================================== */}
+      {/* VISUAL CALENDAR SECTION (Shown in 'split' and 'calendar' tabs)        */}
+      {/* ===================================================================== */}
       {(activeTab === 'split' || activeTab === 'calendar') && (
         <section className="calendar-layout">
           <div className="card calendar-card">
             <div className="calendar-header">
               <div>
-                <h2>🗓 {formatMonthLabel(selectedMonth)} Visual Bill Calendar</h2>
+                <h2>🗓 {formatMonthLabel(selectedMonth)} Visual Bill & Future Plan Calendar</h2>
                 <p className="muted-sm">
-                  Click any day to inspect bills, schedule new ones, or move your Payday.
+                  Click any day to inspect regular bills + 🔮 future planned items, or move your Payday.
                 </p>
               </div>
               <div className="calendar-legend">
@@ -1428,16 +2115,24 @@ function App() {
                           <div
                             key={b.id}
                             className={`cal-bill-pill ${
-                              b.paid ? 'pill-paid' : overdue ? 'pill-overdue' : 'pill-unpaid'
+                              b.paid
+                                ? 'pill-paid'
+                                : overdue
+                                ? 'pill-overdue'
+                                : b.isPlannedFuture
+                                ? 'pill-future'
+                                : 'pill-unpaid'
                             }`}
                             style={
                               !b.paid && !overdue ? { borderLeftColor: cat.color } : undefined
                             }
                             title={`${b.name} - ${formatMoney(b.amount)} (${
-                              b.paid ? 'Paid' : overdue ? 'Overdue' : 'Unpaid'
+                              b.paid ? 'Paid' : overdue ? 'Overdue' : 'Scheduled'
                             })`}
                           >
-                            <span>{b.paid ? '✓' : overdue ? '!' : cat.icon}</span>
+                            <span>
+                              {b.paid ? '✓' : overdue ? '!' : b.isPlannedFuture ? '🔮' : cat.icon}
+                            </span>
                             <span className="cal-bill-name">{b.name}</span>
                           </div>
                         );
@@ -1457,7 +2152,7 @@ function App() {
             <div className="card">
               <div className="day-inspector-header">
                 <h3>
-                  📌 {formatShortMonth(selectedMonth)} {selectedDay} Details
+                  📌 {formatMonthOnly(selectedMonth)} {selectedDay} Details
                 </h3>
                 {effectivePayday === selectedDay ? (
                   <span className="payday-pill">💰 Payday</span>
@@ -1472,11 +2167,11 @@ function App() {
                 )}
               </div>
 
-              {selectedDayBills.length === 0 ? (
-                <p className="muted-sm">No bills scheduled on Day {selectedDay}.</p>
+              {selectedDayRegularBills.length === 0 && selectedDayPlannedItems.length === 0 ? (
+                <p className="muted-sm">No bills or planned payments on Day {selectedDay}.</p>
               ) : (
                 <ul className="mini-bill-list">
-                  {selectedDayBills.map((b) => {
+                  {selectedDayRegularBills.map((b) => {
                     const cat = getCategoryById(b.categoryId);
                     return (
                       <li key={b.id} className={b.paid ? 'mini-bill paid' : 'mini-bill'}>
@@ -1504,13 +2199,39 @@ function App() {
                       </li>
                     );
                   })}
+
+                  {selectedDayPlannedItems.map((occ) => {
+                    const cat = getCategoryById(occ.categoryId);
+                    return (
+                      <li
+                        key={occ.uid}
+                        className={`mini-bill future-mini ${occ.paid ? 'paid' : ''}`}
+                      >
+                        <label className="mini-bill-check">
+                          <input
+                            type="checkbox"
+                            checked={occ.paid}
+                            onChange={() => toggleFutureOccurrencePaid(occ.planId, occ.occIndex)}
+                          />
+                          <div>
+                            <strong>
+                              🔮 {occ.title}
+                            </strong>
+                            <small>
+                              {cat.icon} {formatMoney(occ.amount)} • Planned
+                            </small>
+                          </div>
+                        </label>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
 
-            {/* Add New Bill Form */}
+            {/* Add New Monthly Bill Form */}
             <div className="card">
-              <h3>➕ Add Bill (Day {billDueDay || selectedDay})</h3>
+              <h3>➕ Add Monthly Bill (Day {billDueDay || selectedDay})</h3>
               <form className="bill-form" onSubmit={handleAddBill}>
                 <label>
                   <span>Bill Name</span>
@@ -1580,7 +2301,7 @@ function App() {
                       checked={billAlreadyPaid}
                       onChange={(e) => setBillAlreadyPaid(e.target.checked)}
                     />
-                    <span>Already paid in {formatShortMonth(selectedMonth)}</span>
+                    <span>Already paid in {formatMonthOnly(selectedMonth)}</span>
                   </label>
 
                   <label className="check-pill">
@@ -1602,7 +2323,9 @@ function App() {
         </section>
       )}
 
-      {/* ANALYTICS & CHARTS SECTION */}
+      {/* ===================================================================== */}
+      {/* ANALYTICS & CHARTS SECTION                                            */}
+      {/* ===================================================================== */}
       {(activeTab === 'split' || activeTab === 'analytics') && (
         <section className="analytics-grid">
           <div className="card">
@@ -1757,12 +2480,15 @@ function App() {
         </section>
       )}
 
-      {/* FULL MASTER BILLS LEDGER */}
+      {/* ===================================================================== */}
+      {/* FULL MASTER BILLS LEDGER (Shown in 'split' tab)                       */}
+      {/* ===================================================================== */}
       {activeTab === 'split' && (
         <section className="card">
           <div className="ledger-header">
             <h2>
-              📋 {formatMonthLabel(selectedMonth)} Complete Bill Ledger ({visibleExpenses.length})
+              📋 {formatMonthLabel(selectedMonth)} Complete Bill & Planned Ledger (
+              {visibleExpenses.length + selectedMonthPlanned.length})
             </h2>
 
             <div className="ledger-controls">
@@ -1800,7 +2526,7 @@ function App() {
           {expenses.length === 0 && prevMonthData && prevMonthData.expenses.length > 0 && (
             <div className="rollover-banner">
               <span>
-                No bills entered for <strong>{formatMonthLabel(selectedMonth)}</strong> yet.
+                No regular bills entered for <strong>{formatMonthLabel(selectedMonth)}</strong> yet.
               </span>
               <button
                 type="button"
@@ -1812,12 +2538,62 @@ function App() {
             </div>
           )}
 
-          {visibleExpenses.length === 0 ? (
+          {visibleExpenses.length === 0 && selectedMonthPlanned.length === 0 ? (
             <p className="empty-text">
-              No bills match this view. Click any day on the calendar above to add one!
+              No bills or planned payments match this view. Click any day on the calendar above or
+              open <strong>🔮 Future Plan & Forecast</strong> to schedule upcoming expenses!
             </p>
           ) : (
             <ul className="bill-list">
+              {selectedMonthPlanned.map((occ) => {
+                const cat = getCategoryById(occ.categoryId);
+                return (
+                  <li
+                    key={occ.uid}
+                    className={`bill-item future-ledger-item ${occ.paid ? 'paid' : ''}`}
+                    style={{ borderLeftColor: cat.color }}
+                  >
+                    <label className="bill-check">
+                      <input
+                        type="checkbox"
+                        checked={occ.paid}
+                        onChange={() => toggleFutureOccurrencePaid(occ.planId, occ.occIndex)}
+                      />
+                      <div>
+                        <div className="bill-title-row">
+                          <strong>🔮 {occ.title}</strong>
+                          <span className={`status-badge ${occ.paid ? 'paid' : 'future'}`}>
+                            {occ.paid ? '✓ Paid' : 'Planned Future'}
+                          </span>
+                        </div>
+                        <div className="bill-meta">
+                          <span
+                            className="pill"
+                            style={{ backgroundColor: `${cat.color}18`, color: cat.color }}
+                          >
+                            {cat.icon} {cat.name}
+                          </span>
+                          <span>Scheduled: Day {occ.dueDay}</span>
+                          {occ.note && <span className="note-text">• {occ.note}</span>}
+                        </div>
+                      </div>
+                    </label>
+
+                    <div className="bill-right">
+                      <span className="bill-amount">{formatMoney(occ.amount)}</span>
+                      <button
+                        type="button"
+                        className="btn-icon-sm"
+                        onClick={() => setActiveTab('future')}
+                        title="Manage in Future Planner"
+                      >
+                        🔮
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+
               {visibleExpenses.map((item) => {
                 const cat = getCategoryById(item.categoryId);
                 const overdue = isBillOverdue(item);

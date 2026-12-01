@@ -1072,3 +1072,250 @@ select:focus {
 .cal-cell.payday-cell {
   background: linear-gradient(180deg, rgba(250, 204, 21, 0.14) 0%, var(--bg-subtle) 65%);
 }
+/* ========================================================================= */
+/* v4 Future Payments, Installments & 6-Month Cash-Flow Forecast Styles      */
+/* ========================================================================= */
+
+.clickable-card {
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+
+.clickable-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-2px);
+}
+
+.future-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.forecast-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.forecast-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 0.15s ease, transform 0.1s ease;
+}
+
+.forecast-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-2px);
+}
+
+.forecast-card.deficit {
+  border-color: #fca5a5;
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.forecast-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.forecast-badge {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.forecast-badge.ok { background: #dcfce7; color: #166534; }
+.forecast-badge.warn { background: #fef3c7; color: #92400e; }
+.forecast-badge.bad { background: #fee2e2; color: #991b1b; }
+
+.forecast-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.forecast-lines div {
+  display: flex;
+  justify-content: space-between;
+}
+
+.forecast-net {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 0.9rem;
+}
+
+.forecast-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mini-plan-tag {
+  font-size: 0.7rem;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.future-columns {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
+  gap: 18px;
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .future-columns {
+    grid-template-columns: 1fr;
+  }
+}
+
+.type-selector {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.type-btn {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  padding: 7px 6px;
+  font-size: 0.8rem;
+}
+
+.type-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+
+.calc-hint {
+  color: var(--accent);
+  font-size: 0.8rem;
+  margin-top: 4px;
+}
+
+.sinking-preview,
+.sinking-bar-note {
+  background: rgba(37, 99, 235, 0.08);
+  border: 1px solid rgba(37, 99, 235, 0.25);
+  color: var(--text-main);
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 0.82rem;
+}
+
+.future-plans-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.future-plan-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-left-width: 5px;
+  border-radius: 10px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fp-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.fp-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.fp-type-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.priority-pill {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.priority-pill.ess { background: #fee2e2; color: #991b1b; }
+.priority-pill.flex { background: #fef3c7; color: #92400e; }
+
+.occ-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.occ-chip {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+.occ-chip.paid {
+  background: #dcfce7;
+  border-color: #86efac;
+  color: #166534;
+  text-decoration: line-through;
+}
+
+.cal-bill-pill.pill-future {
+  background: rgba(124, 58, 237, 0.12);
+  color: var(--text-main);
+  border-left: 3px dashed var(--accent);
+}
+
+.mini-bill.future-mini {
+  border-style: dashed;
+  border-color: var(--accent);
+}
+
+.future-ledger-item {
+  border-style: dashed;
+}
+
+.status-badge.future {
+  background: #ede9fe;
+  color: #5b21b6;
+}
